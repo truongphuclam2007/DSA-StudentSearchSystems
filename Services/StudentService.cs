@@ -1,86 +1,73 @@
-// Services/StudentService.cs
-// =============================================================================
-// LỚP DỊCH VỤ — API công khai duy nhất mà UI sẽ gọi
-// =============================================================================
-// Giữ BA chỉ mục cùng trỏ tới một tập đối tượng Student:
-//
-//     StudentHashTable  (MSSV -> Student)   : nguồn sự thật, tra cứu O(1)
-//     OrderStatisticAvl ((GPA, MSSV))        : tìm theo GPA, khoảng, hạng, top k
-//     NameTrie          (tên -> Student)     : gợi ý tên (gõ có dấu hay không dấu)
-//
-// Nguyên tắc quan trọng nhất: MỌI thao tác ghi phải cập nhật CẢ BA chỉ mục,
-// và phải KIỂM TRA HỢP LỆ TRƯỚC khi chạm vào bất kỳ chỉ mục nào. Nếu dữ liệu
-// sai mà đã sửa được một nửa thì ba chỉ mục sẽ lệch nhau (half-updated state).
-//
-// Không dùng List/LINQ: danh sách trả về là DynamicArray tự cài, sắp xếp bằng
-// MergeSort tự cài.
-//
-// Ngoại lệ trả về cho UI:
-//   ArgumentException          : dữ liệu không hợp lệ / tên không khớp MSSV khi xóa
-//   InvalidOperationException  : MSSV đã tồn tại
-//   KeyNotFoundException       : không tìm thấy MSSV
-// =============================================================================
 using System.Diagnostics;
 using StudentIndex.Core;
 using StudentIndex.Models;
 namespace StudentIndex.Services;
 
-/// <summary>API công khai cho UI: giữ 3 chỉ mục (hash, AVL, trie) luôn đồng bộ.</summary>
+// =====================================================================================
+// StudentService — LỚP ĐIỀU PHỐI: giữ CÙNG MỘT tập sinh viên trong nhiều cấu trúc dữ liệu,
+// mỗi cấu trúc tối ưu cho một kiểu truy vấn:
+//
+//   Cấu trúc               Phục vụ                                   Độ phức tạp
+//   -------------------    ----------------------------------------  -------------------
+//   StudentHashTable       tìm/xóa theo MSSV, kiểm tra trùng MSSV     O(1) trung bình
+//   OrderStatisticAvl      theo GPA: khoảng, top-k, hạng k, đếm       O(log n) (+ số kết quả)
+//   NameTrie               gợi ý theo tiền tố họ tên                  O(|tiền tố| + kết quả)
+//   SortedArray (x2)       liệt kê theo MSSV / theo tên               O(n) sao chép, không sắp lại
+//
+// Các cấu trúc chỉ lưu THAM CHIẾU tới cùng các đối tượng Student (không nhân bản dữ liệu).
+// Mọi thao tác ghi (Insert/Delete/Update) phải cập nhật TẤT CẢ cấu trúc cho đồng bộ.
+//
+// An toàn đa luồng: giao diện web có thể gọi từ nhiều luồng, nên mọi truy cập dữ liệu đều nằm
+// trong lock (_sync). Quy ước: hàm public lấy khóa rồi gọi hàm "...Locked" làm việc thật.
+// =====================================================================================
 public class StudentService
 {
-    private readonly StudentHashTable _byId = new();
-    private readonly OrderStatisticAvl _byGpa = new();
-    private readonly NameTrie _byName = new();
+    private readonly StudentHashTable _byId = new();   // Chỉ mục theo MSSV — cũng là "nguồn sự thật" về ai đang tồn tại.
+    private readonly OrderStatisticAvl _byGpa = new(); // Chỉ mục theo GPA.
+    private readonly NameTrie _byName = new();         // Chỉ mục tiền tố họ tên.
 
-    // Thứ tự "hiện tất cả" theo MSSV / theo tên: dựng lười ở lần ListAll đầu tiên, sau đó
-    // mỗi lần thêm / sửa / xóa chỉ chèn hoặc gỡ đúng một phần tử (null = chưa dựng).
+    // Hai danh sách đã sắp, tạo LƯỜI: chỉ dựng khi lần đầu cần liệt kê (null = chưa dựng).
+    // Khi đã dựng thì được cập nhật dần theo từng thao tác ghi thay vì sắp lại từ đầu.
     private SortedArray<Student>? _sortedById, _sortedByName;
 
-    // Tổng GPA tính theo phần trăm điểm (GPA đã làm tròn 2 chữ số => số nguyên, cộng trừ
-    // không sai số) để lấy điểm trung bình O(1) thay vì duyệt cả danh sách.
+    // Tổng GPA tính theo đơn vị 1/100 (số nguyên). Dùng số nguyên để cộng/trừ hàng triệu lần
+    // mà không tích lũy sai số làm tròn của double. Nhờ đó GPA trung bình tính được trong O(1).
     private long _gpaHundredths;
 
-    // Trang web chạy truy vấn nặng trên luồng nền, và nhiều tab dùng chung một StudentService:
-    // mọi thao tác đọc / ghi đi qua khóa này để không bao giờ đọc ba chỉ mục đang sửa dở.
-    private readonly Lock _sync = new();
-    private long _version;   // tăng sau mỗi lần thêm / sửa / xóa (để biết bản chụp còn mới không)
+    private readonly Lock _sync = new();   // Khóa bảo vệ toàn bộ dữ liệu (kiểu Lock của .NET 9+).
+    private long _version;                 // Tăng sau MỖI thao tác ghi; dùng để phát hiện dữ liệu đã đổi (xem PrepareSortedLists).
 
-    /// <summary>Tổng số sinh viên.</summary>
-    public int Count => _byId.Count;
+    public int Count => _byId.Count;       // Số sinh viên.
 
-    /// <summary>GPA trung bình (0 nếu chưa có ai). O(1).</summary>
+    // GPA trung bình = tổng (đơn vị 1/100) / 100 / số sinh viên. Không có ai thì trả 0 (tránh chia cho 0).
     public double AverageGpa => Count == 0 ? 0 : _gpaHundredths / 100.0 / Count;
 
+    // Đổi GPA sang số nguyên phần trăm: 3.45 -> 345. Math.Round để khử sai số nhị phân (3.45*100 = 344.99999...).
     private static long Hundredths(double gpa) => (long)Math.Round(gpa * 100);
 
-    /// <summary>
-    /// Thêm sinh viên. ArgumentException nếu dữ liệu sai, InvalidOperationException nếu trùng MSSV.
-    /// O(log n + L).
-    /// </summary>
+    // THÊM sinh viên. Kiểm tra/chuẩn hóa dữ liệu (new Student) NGOÀI khóa để giữ khóa ngắn nhất có thể.
     public Student Insert(string sid, string hoTen, double gpa)
     {
-        var s = new Student(sid, hoTen, gpa);
+        var s = new Student(sid, hoTen, gpa);  // Ném ArgumentException nếu dữ liệu sai.
         lock (_sync) return InsertLocked(s);
     }
 
     private Student InsertLocked(Student s)
-    {  // constructor tự gọi Validate -> ném lỗi trước khi chạm chỉ mục
-        // Thêm vào bảng băm TRƯỚC: nếu trùng MSSV thì dừng ngay, AVL/Trie chưa bị đụng tới.
+    {
+        // Thêm vào bảng băm TRƯỚC: nó vừa thêm vừa kiểm tra trùng MSSV. Nếu trùng thì dừng ngay,
+        // các cấu trúc khác chưa bị đụng tới => dữ liệu vẫn nhất quán.
         if (!_byId.Add(s)) throw new InvalidOperationException($"MSSV {s.Sid} đã tồn tại.");
-        _byGpa.Insert(s);   // O(log n)
-        _byName.Insert(s);  // O(L)
-        _sortedById?.Add(s);
+        _byGpa.Insert(s);                    // O(log n).
+        _byName.Insert(s);                   // O(độ dài tên).
+        _sortedById?.Add(s);                 // "?." : chỉ cập nhật nếu danh sách đã được dựng. O(n) dời phần tử.
         _sortedByName?.Add(s);
-        _gpaHundredths += Hundredths(s.Gpa);
-        _version++;
+        _gpaHundredths += Hundredths(s.Gpa); // Cập nhật tổng để tính trung bình.
+        _version++;                          // Đánh dấu dữ liệu đã thay đổi.
         return s;
     }
 
-    /// <summary>
-    /// Xóa và trả về sinh viên. KeyNotFoundException nếu không có MSSV.
-    /// Nếu truyền <paramref name="expectedName"/> (không rỗng) mà khác tên thật của MSSV đó
-    /// thì ném ArgumentException và KHÔNG xóa — tránh xóa nhầm người. O(log n + L).
-    /// </summary>
+    // XÓA sinh viên theo MSSV. expectedName (tùy chọn) là lớp bảo vệ: người dùng nhập kèm tên,
+    // nếu tên không khớp với MSSV thì từ chối xóa — tránh xóa nhầm do gõ sai MSSV.
     public Student Delete(string sid, string? expectedName = null)
     {
         lock (_sync) return DeleteLocked(sid, expectedName);
@@ -88,31 +75,27 @@ public class StudentService
 
     private Student DeleteLocked(string sid, string? expectedName)
     {
-        var s = Require(sid);
+        var s = Require(sid);                // Không có MSSV => KeyNotFoundException.
         if (!string.IsNullOrWhiteSpace(expectedName) && !NameMatches(s, expectedName))
             throw new ArgumentException(
                 $"MSSV {s.Sid} là của \"{s.HoTen}\", không khớp với tên đã nhập \"{expectedName.Trim()}\". Không xóa.");
 
+        // Gỡ khỏi mọi cấu trúc. Với cây AVL phải dùng khóa (GPA, MSSV) HIỆN TẠI của sinh viên.
         _byId.Remove(s.Sid);
-        _byGpa.Remove(GpaKey.From(s));  // GPA hiện tại chính là khóa đang nằm trong cây
+        _byGpa.Remove(GpaKey.From(s));
         _byName.Remove(s);
         _sortedById?.Remove(s);
         _sortedByName?.Remove(s);
         _gpaHundredths -= Hundredths(s.Gpa);
         _version++;
-        return s;
+        return s;                            // Trả về sinh viên đã xóa (để giao diện hiển thị / hoàn tác).
     }
 
-    /// <summary>
-    /// Tên nhập vào có đúng là tên của sinh viên không: không phân biệt hoa thường,
-    /// khoảng trắng thừa hay dạng Unicode; vẫn phân biệt dấu ("Lan" khác "Lân").
-    /// </summary>
+    // So tên không phân biệt hoa thường và khoảng trắng thừa, nhưng VẪN phân biệt dấu
+    // ("Lê" khác "Le") — vì đây là bước xác nhận trước khi xóa nên cần chặt chẽ.
     public static bool NameMatches(Student s, string name) => VietnameseText.Clean(s.HoTen) == VietnameseText.Clean(name);
 
-    /// <summary>
-    /// Sửa tên và/hoặc GPA (MSSV không đổi). Kiểm tra hợp lệ trước khi chạm chỉ mục.
-    /// Truyền null cho trường không muốn đổi.
-    /// </summary>
+    // CẬP NHẬT tên và/hoặc GPA (tham số null = giữ nguyên giá trị cũ).
     public Student Update(string sid, string? hoTen = null, double? gpa = null)
     {
         lock (_sync) return UpdateLocked(sid, hoTen, gpa);
@@ -121,122 +104,106 @@ public class StudentService
     private Student UpdateLocked(string sid, string? hoTen, double? gpa)
     {
         var s = Require(sid);
-        // Kiểm tra + chuẩn hóa giá trị MỚI trước. Sai thì ném lỗi, chưa có gì bị sửa.
+        // Kiểm tra + chuẩn hóa giá trị mới TRƯỚC khi sửa bất cứ gì: nếu không hợp lệ thì ném lỗi
+        // khi dữ liệu còn nguyên. "??" : null thì lấy giá trị hiện tại. "_" : bỏ qua MSSV trả về.
         var (_, newName, newGpa) = Student.Validate(s.Sid, hoTen ?? s.HoTen, gpa ?? s.Gpa);
 
-        if (newGpa != s.Gpa)
+        if (newGpa != s.Gpa)                   // Chỉ đụng tới cây AVL khi GPA thực sự đổi.
         {
-            // GPA là một phần của khóa AVL => không thể sửa tại chỗ.
-            // Phải xóa bằng khóa CŨ, đổi GPA, rồi chèn lại với khóa MỚI.
+            // Khóa của cây chứa GPA, nên KHÔNG được sửa GPA khi nút còn trong cây (cây sẽ sai thứ tự).
+            // Quy trình chuẩn: gỡ theo khóa cũ -> sửa -> chèn lại theo khóa mới.
             _byGpa.Remove(GpaKey.From(s));
-            _gpaHundredths += Hundredths(newGpa) - Hundredths(s.Gpa);
+            _gpaHundredths += Hundredths(newGpa) - Hundredths(s.Gpa); // Cộng phần chênh lệch vào tổng.
             s.Gpa = newGpa;
             _byGpa.Insert(s);
         }
-        if (newName != s.HoTen)
+        if (newName != s.HoTen)                // Tương tự cho tên: Trie và danh sách theo tên dùng tên làm khóa.
         {
-            // Tương tự: Trie tìm đường theo tên, nên phải xóa bằng tên CŨ rồi chèn tên MỚI.
-            // Danh sách sắp theo tên cũng vậy: gỡ khi khóa còn là tên cũ, đổi tên, chèn lại.
-            _byName.Remove(s);
+            _byName.Remove(s);                 // Gỡ theo tên CŨ (Trie tính khóa từ s.HoTen hiện tại).
             _sortedByName?.Remove(s);
             s.HoTen = newName;
-            _byName.Insert(s);
+            _byName.Insert(s);                 // Chèn lại theo tên MỚI.
             _sortedByName?.Add(s);
         }
-        // Bảng băm không cần sửa: khóa là MSSV (không đổi) và nó giữ cùng đối tượng s.
+        // MSSV không đổi nên bảng băm và danh sách theo MSSV không cần cập nhật.
         _version++;
         return s;
     }
 
-    /// <summary>Tìm theo MSSV, O(1) trung bình — chỉ dùng bảng băm.</summary>
+    // Tìm theo MSSV (bỏ khoảng trắng thừa người dùng gõ). Trả null nếu không có.
     public Student? FindById(string sid)
     {
         lock (_sync) return _byId.Find(sid.Trim());
     }
 
-    /// <summary>
-    /// Truyền gpa để tìm đúng, hoặc low/high cho khoảng (thiếu cận = 0.0 / 4.0).
-    /// Truyền cả hai kiểu -> ArgumentException.
-    /// Kết quả sắp GPA GIẢM DẦN (khớp cột hạng), cùng GPA thì theo tên.
-    /// </summary>
-    /// <remarks>
-    /// Hai cách, chọn theo số kết quả k (đếm trước bằng CountInRange, O(log n)):
-    ///   - k nhỏ: lấy k người từ cây AVL O(log n + k) rồi MergeSort O(k log k).
-    ///   - k lớn (≥ n/8) và danh sách theo tên đã dựng: SẮP ĐẾM theo GPA trên danh sách đó.
-    ///     GPA chỉ có 401 giá trị (0.00..4.00) nên đếm được O(n + 401), và sắp đếm ỔN ĐỊNH
-    ///     nên trong cùng một GPA vẫn giữ thứ tự tên — khỏi so sánh tên lần nào.
-    ///     (1 triệu người, GPA 0 - 4: ~2,6 giây với MergeSort, còn ~0,1 giây.)
-    /// </remarks>
+    // Tìm theo GPA: hoặc đúng một giá trị (gpa), hoặc theo khoảng [low, high] (thiếu cận thì lấy 0 / 4).
+    // Kết quả sắp theo GPA giảm dần, cùng GPA thì theo tên.
     public DynamicArray<Student> FindByGpa(double? gpa = null, double? low = null, double? high = null)
     {
         if (gpa != null && (low != null || high != null))
             throw new ArgumentException("Chỉ truyền gpa hoặc khoảng low/high, không cả hai.");
-        // Làm tròn 2 chữ số như cây AVL (3.0999999 được coi là 3.1).
         double lo = Student.RoundGpa(gpa ?? low ?? 0.0), hi = Student.RoundGpa(gpa ?? high ?? 4.0);
         DynamicArray<Student> found;
         lock (_sync)
         {
-            int k = _byGpa.CountInRange(lo, hi);
+            int k = _byGpa.CountInRange(lo, hi); // Đếm trước số kết quả: O(log n), chưa cần lấy ra.
+            // CHỌN THUẬT TOÁN theo kích thước kết quả:
+            //  - Kết quả LỚN (>= 1/8 tổng số) và đã có danh sách theo tên: dùng counting sort O(n)
+            //    — rẻ hơn lấy k phần tử rồi MergeSort O(k log k) khi k gần bằng n.
+            //  - Kết quả NHỎ: lấy từ cây AVL O(log n + k) rồi sắp k phần tử đó.
             if (_sortedByName != null && k >= Count / 8 && k > 0)
                 return CountingSortByGpaDesc(_sortedByName, lo, hi, k);
             found = _byGpa.FindRange(lo, hi);
         }
-        // Sắp trên bản chép riêng nên không cần giữ khóa (khóa tên của Student tự tính lại khi đổi tên).
-        // Cây trả về theo (GPA, MSSV); sắp lại theo (GPA giảm, tên). O(k log k) trên k kết quả.
+        // Sắp NGOÀI khóa (đã có bản sao riêng) để không chặn các luồng khác trong lúc sắp.
         return Sorted(WithNameKeys(found.ToArray()), CompareByGpaDescThenName);
     }
 
-    /// <summary>
-    /// Sắp đếm (counting sort) ổn định theo GPA giảm dần, chỉ lấy người có GPA trong [lo, hi].
-    /// Đầu vào đã theo tên => kết quả theo (GPA giảm, tên). O(n + 401).
-    /// </summary>
+    // COUNTING SORT (sắp xếp đếm) theo GPA giảm dần, ổn định.
+    // GPA chỉ có 401 mức (0.00..4.00 => 0..400 phần trăm) nên đếm bằng mảng 401 ô thay vì so sánh.
+    // Duyệt đầu vào theo thứ tự TÊN; vì counting sort ổn định nên trong cùng một mức GPA, thứ tự tên
+    // được giữ nguyên => kết quả "GPA giảm dần, rồi theo tên" mà không cần phép so sánh nào. O(n + 401).
     private static DynamicArray<Student> CountingSortByGpaDesc(SortedArray<Student> byName, double lo, double hi, int expected)
     {
-        const int Levels = 401;   // 0.00, 0.01, ..., 4.00
-        long loH = Math.Max(0, Hundredths(lo)), hiH = Math.Min(Levels - 1, Hundredths(hi));
-        var count = new int[Levels];
+        const int Levels = 401;                            // Số mức GPA có thể có.
+        long loH = Math.Max(0, Hundredths(lo)), hiH = Math.Min(Levels - 1, Hundredths(hi)); // Kẹp khoảng vào [0, 400].
+        var count = new int[Levels];                       // Bước 1: ĐẾM số sinh viên ở mỗi mức GPA.
         for (int i = 0; i < byName.Count; i++)
         {
             long g = Hundredths(byName[i].Gpa);
-            if (g >= loH && g <= hiH) count[g]++;
+            if (g >= loH && g <= hiH) count[g]++;          // Chỉ đếm sinh viên trong khoảng cần tìm.
         }
-        // Vị trí bắt đầu của từng mức GPA, mức cao nhất đứng đầu.
+        // Bước 2: TỔNG TIỀN TỐ theo chiều GIẢM DẦN: next[g] = vị trí bắt đầu của nhóm GPA g trong kết quả
+        // = tổng số sinh viên có GPA lớn hơn g. Duyệt từ 400 về 0 để nhóm GPA cao đứng đầu.
         var next = new int[Levels];
         int total = 0;
         for (int g = Levels - 1; g >= 0; g--) { next[g] = total; total += count[g]; }
 
-        var result = new Student[total];
-        for (int i = 0; i < byName.Count; i++)   // duyệt theo thứ tự tên => ổn định
+        var result = new Student[total];                   // Bước 3: PHÂN PHỐI từng sinh viên vào đúng chỗ.
+        for (int i = 0; i < byName.Count; i++)
         {
             var s = byName[i];
             long g = Hundredths(s.Gpa);
-            if (g >= loH && g <= hiH) result[next[g]++] = s;
+            if (g >= loH && g <= hiH) result[next[g]++] = s; // Ghi vào vị trí trống kế tiếp của nhóm g.
         }
-        Debug.Assert(total == expected);
+        Debug.Assert(total == expected);                   // Kiểm tra (chỉ ở bản Debug): khớp với số đếm từ cây AVL.
         return DynamicArray<Student>.From(result);
     }
 
-    /// <summary>
-    /// Đếm số sinh viên có GPA trong [low, high] (thiếu cận = 0.0 / 4.0) bằng
-    /// CountInRange của cây — O(log n), không cần duyệt từng người.
-    /// </summary>
+    // Đếm số sinh viên có GPA trong [low, high] — O(log n) nhờ Size trong cây AVL.
     public int CountByGpa(double? low = null, double? high = null)
     {
         lock (_sync) return _byGpa.CountInRange(low ?? 0.0, high ?? 4.0);
     }
 
-    /// <summary>k sinh viên GPA cao nhất (hạng 1..k). ArgumentException nếu k &lt; 0. O(log n + k).</summary>
+    // k sinh viên GPA cao nhất — O(log n + k).
     public DynamicArray<Student> TopK(int k)
     {
         if (k < 0) throw new ArgumentException("K phải là số nguyên ≥ 0.");
         lock (_sync) return _byGpa.TopK(k);
     }
 
-    /// <summary>
-    /// Sinh viên đứng hạng k theo GPA (1 = cao nhất) — SelectKth của cây AVL thống kê
-    /// thứ tự, O(log n): tại mỗi nút dùng Size của cây con phải để biết rẽ trái hay phải.
-    /// ArgumentException nếu k ngoài [1, Count].
-    /// </summary>
+    // Sinh viên có GPA cao thứ k (k = 1 là cao nhất) — O(log n).
     public Student SelectKth(int k)
     {
         lock (_sync) return SelectKthLocked(k);
@@ -244,118 +211,113 @@ public class StudentService
 
     private Student SelectKthLocked(int k)
     {
+        // Kiểm tra trước để báo lỗi dễ hiểu bằng tiếng Việt thay vì ArgumentOutOfRangeException của cây.
         if (Count == 0) throw new ArgumentException("Chưa có sinh viên nào.");
         if (k < 1 || k > Count) throw new ArgumentException($"Hạng k phải trong khoảng [1, {Count}].");
         return _byGpa.SelectKth(k);
     }
 
-    /// <summary>Gợi ý tên theo tiền tố (có dấu hay không dấu, không phân biệt hoa thường).</summary>
+    // Gợi ý tối đa limit sinh viên có họ tên khớp tiền tố (không phân biệt dấu, hoa thường).
     public Student[] SuggestNames(string prefix, int limit = 10)
     {
         lock (_sync) return _byName.SearchByPrefix(prefix, limit);
     }
 
 
-    /// <summary>
-    /// Danh sách tất cả, sortBy = "id" | "name" | "gpa".
-    ///   id   : MSSV tăng dần.
-    ///   name : theo TÊN rồi họ + tên đệm, đúng bảng chữ cái tiếng Việt.
-    ///   gpa  : GPA giảm dần, đúng thứ tự hạng 1, 2, 3, ...
-    /// id / name: lần đầu O(n log n) để dựng mảng đã sắp, các lần sau chỉ chép ra O(n).
-    /// </summary>
+    // Liệt kê toàn bộ theo "id" (MSSV), "name" (tên) hoặc "gpa" (giảm dần).
     public DynamicArray<Student> ListAll(string sortBy = "id")
     {
         lock (_sync) return ListAllLocked(sortBy);
     }
 
+    // Biểu thức switch: chọn nguồn dữ liệu đã có thứ tự sẵn, chỉ việc sao chép ra — O(n), không sắp lại.
     private DynamicArray<Student> ListAllLocked(string sortBy) => sortBy switch
     {
         "id" => SortedById().ToDynamicArray(),
         "name" => SortedByName().ToDynamicArray(),
-        "gpa" => _byGpa.InOrderDescending(), // duyệt ngược cây AVL, không cần sắp
+        "gpa" => _byGpa.InOrderDescending(),             // Cây AVL vốn đã có thứ tự theo GPA.
         _ => throw new ArgumentException($"sortBy không hợp lệ: {sortBy}"),
     };
 
+    // Lấy danh sách theo MSSV; nếu chưa có thì dựng ngay ("??=" : gán khi đang null) — O(n log n) một lần.
     private SortedArray<Student> SortedById() =>
         _sortedById ??= new SortedArray<Student>(_byId.ToArray(), CompareById);
 
+    // Tương tự cho danh sách theo tên (tính sẵn khóa tên trước khi sắp).
     private SortedArray<Student> SortedByName() =>
         _sortedByName ??= new SortedArray<Student>(WithNameKeys(_byId.ToArray()), CompareByName);
 
-    /// <summary>
-    /// Dựng sẵn hai danh sách sắp theo MSSV và theo tên (mỗi cái O(n log n), chỉ một lần).
-    /// Gọi trên luồng nền ngay sau khi nạp dữ liệu, để lần đầu người dùng bấm "theo tên"
-    /// không phải chờ vài giây với 1 triệu sinh viên.
-    /// </summary>
-    /// <remarks>
-    /// Phần nặng (tính khóa tên, sắp) chạy NGOÀI khóa trên một bản chụp, để thêm / sửa / xóa
-    /// trong lúc đó không phải chờ. Xong thì vào khóa: dữ liệu chưa đổi kể từ lúc chụp thì
-    /// dùng kết quả; đã đổi thì chụp và làm lại.
-    /// </remarks>
+    // Dựng TRƯỚC hai danh sách đã sắp ở luồng nền (UI/AppState gọi qua Task.Run ngay sau khi nạp dữ liệu), để lần liệt kê đầu
+    // tiên của người dùng không phải chờ. Việc sắp xếp (tốn thời gian) chạy NGOÀI khóa, nên trong lúc
+    // đó người dùng vẫn thêm/sửa/xóa được — kỹ thuật "khóa lạc quan" (optimistic concurrency):
+    //   1. Trong khóa: chụp dữ liệu + ghi lại _version.
+    //   2. Ngoài khóa: sắp xếp trên bản chụp.
+    //   3. Trong khóa: nếu _version không đổi => bản chụp vẫn đúng, lưu lại; nếu đã đổi => làm lại từ đầu.
     public void PrepareSortedLists()
     {
-        while (true)
+        while (true)                                       // Lặp cho tới khi lưu được kết quả hợp lệ.
         {
             Student[] items;
             long version;
-            lock (_sync)
+            lock (_sync)                                   // Bước 1.
             {
-                if (_sortedById != null && _sortedByName != null) return;
+                if (_sortedById != null && _sortedByName != null) return; // Đã có đủ => không cần làm gì.
                 items = _byId.ToArray();
                 version = _version;
             }
+            // Bước 2. Clone vì SortedArray sắp tại chỗ và giữ luôn mảng truyền vào — hai danh sách cần hai mảng riêng.
             var byId = new SortedArray<Student>((Student[])items.Clone(), CompareById);
             var byName = new SortedArray<Student>(WithNameKeys(items), CompareByName);
-            lock (_sync)
+            lock (_sync)                                   // Bước 3.
             {
-                if (version != _version) continue;   // có thay đổi trong lúc sắp: làm lại
-                _sortedById ??= byId;
+                if (version != _version) continue;         // Có thao tác ghi xen vào => bản chụp đã cũ, làm lại.
+                _sortedById ??= byId;                      // "??=" : không đè nếu luồng khác đã kịp dựng.
                 _sortedByName ??= byName;
                 return;
             }
         }
     }
 
+    // So theo MSSV (ordinal).
     private static int CompareById(Student a, Student b) => string.CompareOrdinal(a.Sid, b.Sid);
 
-    /// <summary>
-    /// Thứ tự theo tên kiểu Việt Nam (tên → họ + đệm), cuối cùng theo MSSV.
-    /// Dùng khóa tên tính sẵn trên mỗi Student nên mỗi phép so sánh không phải chuẩn hóa lại chuỗi.
-    /// </summary>
+    // So theo tên tiếng Việt (khóa NameKey đã cache), trùng tên thì theo MSSV.
+    // Phân xử bằng MSSV khiến thứ tự là TOÀN PHẦN (không có hai sinh viên "bằng nhau") — điều kiện
+    // cần để SortedArray.Remove luôn tìm đúng phần tử.
     public static int CompareByName(Student a, Student b)
     {
         int c = string.CompareOrdinal(a.NameKey, b.NameKey);
         return c != 0 ? c : string.CompareOrdinal(a.Sid, b.Sid);
     }
 
+    // GPA giảm dần (đảo b với a), cùng GPA thì theo tên.
     private static int CompareByGpaDescThenName(Student a, Student b)
     {
         int c = b.Gpa.CompareTo(a.Gpa);
         return c != 0 ? c : CompareByName(a, b);
     }
 
-    /// <summary>
-    /// Tính sẵn khóa tên cho cả mảng trước khi sắp. Mỗi khóa tính độc lập nên chia cho
-    /// nhiều luồng được (1 triệu tên: ~2 giây một luồng -> vài trăm ms); mỗi phần tử chỉ
-    /// do một luồng đụng tới.
-    /// </summary>
+    // Tính sẵn khóa tên (NameKey) cho mọi sinh viên trước khi sắp xếp. Với mảng lớn (>= 10.000) thì
+    // tính SONG SONG trên nhiều lõi CPU (Parallel.For); "_ =" nghĩa là chỉ cần tác dụng phụ (điền cache).
+    // Sau đó MergeSort chỉ đọc khóa đã có => sắp xếp nhanh hơn nhiều.
     private static Student[] WithNameKeys(Student[] items)
     {
         if (items.Length >= 10_000) Parallel.For(0, items.Length, i => _ = items[i].NameKey);
         return items;
     }
 
+    // Sắp mảng bằng MergeSort (ổn định) rồi bọc vào DynamicArray.
     private static DynamicArray<Student> Sorted(Student[] items, Comparison<Student> compare)
     {
         MergeSort.Sort(items, compare);
         return DynamicArray<Student>.From(items);
     }
 
-    // Chỉ dùng cho test (InternalsVisibleTo) để kiểm tra ba chỉ mục khớp nhau.
+    // Lộ các chỉ mục bên trong cho code cùng project (internal). Hiện chưa có chỗ nào dùng tới.
     internal OrderStatisticAvl GpaIndex => _byGpa;
     internal NameTrie NameIndex => _byName;
 
-    // Lấy sinh viên hoặc ném KeyNotFoundException.
+    // Tìm sinh viên theo MSSV hoặc ném lỗi "không tìm thấy" — dùng chung cho Delete/Update.
     private Student Require(string sid) =>
         _byId.Find(sid.Trim()) ?? throw new KeyNotFoundException($"Không tìm thấy MSSV {sid}.");
 }

@@ -8,13 +8,11 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Test project has its own csproj -->
     <Compile Remove="Tests/**" />
     <Compile Remove="UI/**" />
     <Content Remove="UI/**" />
     <None Remove="UI/**;Tests/**" />
     <None Include="seed_data.json" CopyToOutputDirectory="PreserveNewest" />
-    <InternalsVisibleTo Include="StudentIndex.Tests" />
   </ItemGroup>
 
 </Project>

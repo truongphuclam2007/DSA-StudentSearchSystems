@@ -1,205 +1,200 @@
-// Core/VietnameseText.cs
-// =============================================================================
-// XỬ LÝ TIẾNG VIỆT — chuẩn hóa để tìm kiếm và so sánh theo bảng chữ cái tiếng Việt
-// =============================================================================
-// 1) Unicode NFC: chữ "ễ" có thể được gõ thành 1 ký tự (dạng dựng sẵn) hoặc
-//    "e" + dấu mũ + dấu ngã rời (dạng tổ hợp), tùy bộ gõ. Hai dạng nhìn giống
-//    nhau nhưng khác mã => phải đưa về MỘT dạng (NFC) trước khi so sánh.
-//
-// 2) Fold (bỏ dấu): "Nguyễn Đức" -> "nguyen duc". Dùng làm khóa của Trie để
-//    gõ có dấu hay không dấu đều ra kết quả.
-//
-// 3) So sánh theo bảng chữ cái tiếng Việt:
-//      a ă â b c d đ e ê g h i k l m n o ô ơ p q r s t u ư v x y
-//    So mã Unicode (Ordinal) sẽ xếp "Đ", "Á", "Ư"... SAU chữ "z" => sai.
-//    Ở đây mỗi chữ được tách thành (chữ cái gốc, thanh điệu):
-//      - So chữ cái trước theo bảng trên ("Dũng" < "Đạt" < "Em").
-//      - Chữ cái giống hệt thì mới so thanh: ngang < huyền < hỏi < ngã < sắc < nặng.
-//
-// 4) Sắp theo TÊN: người Việt sắp theo tên (từ cuối) rồi mới tới họ và tên đệm.
-// =============================================================================
 using System.Globalization;
 using System.Text;
 namespace StudentIndex.Core;
 
+// =====================================================================================
+// VietnameseText — XỬ LÝ CHUỖI TIẾNG VIỆT: chuẩn hóa để tìm kiếm và so sánh theo thứ tự từ điển.
+//
+// Kiến thức Unicode cần biết: một chữ có dấu như "ễ" có thể biểu diễn 2 cách:
+//   - NFC (dựng sẵn) : 1 ký tự U+1EC5 "ễ".
+//   - NFD (tổ hợp)   : 'e' + U+0302 (dấu mũ ^) + U+0303 (dấu ngã ~).
+// Các dấu tổ hợp thuộc nhóm NonSpacingMark. Đưa chuỗi về NFD rồi BỎ các dấu này => chữ không dấu.
+// Riêng "đ/Đ" là chữ cái riêng (không tách được thành d + dấu) nên phải đổi tay sang 'd'.
+//
+// Ba nhóm chức năng:
+//   1. Clean / Fold   : chuẩn hóa chuỗi (giữ dấu / bỏ dấu), chữ thường, gộp khoảng trắng.
+//   2. MakeKey/Compare: so sánh theo BẢNG CHỮ CÁI TIẾNG VIỆT (a < ă < â < b < ... < d < đ < ...),
+//                       chữ cái quyết định trước, thanh điệu (ngang < huyền < hỏi < ngã < sắc < nặng)
+//                       chỉ phân xử khi chữ cái giống hệt; cuối cùng so ordinal để không bao giờ
+//                       trả về 0 cho hai chuỗi khác nhau (thứ tự toàn phần, sắp xếp ổn định).
+//   3. MakeNameKey    : khóa sắp xếp theo kiểu Việt Nam — TÊN trước, rồi mới tới họ + đệm.
+// =====================================================================================
 public static class VietnameseText
 {
-    // Bảng chữ cái tiếng Việt (thêm f, j, w, z cho tên nước ngoài), đã chữ thường.
+    // 29 chữ cái tiếng Việt + f, j, w, z (chữ ngoại lai) theo đúng thứ tự từ điển.
+    // Vị trí trong chuỗi này chính là "hạng" của chữ cái khi so sánh.
     private const string Alphabet = "aăâbcdđeêfghijklmnoôơpqrstuưvwxyz";
 
-    /// <summary>NFC + chữ thường + bỏ khoảng trắng đầu/cuối + gộp khoảng trắng. Giữ dấu.</summary>
+    // Clean: GIỮ dấu. Chuẩn hóa về NFC (dựng sẵn) để hai cách gõ khác nhau cho cùng một chuỗi,
+    // rồi chuyển chữ thường + cắt/gộp khoảng trắng. Vd "  NGUYỄN   Văn " -> "nguyễn văn".
     public static string Clean(string? s)
     {
-        if (string.IsNullOrEmpty(s)) return string.Empty;
+        if (string.IsNullOrEmpty(s)) return string.Empty;   // null hoặc "" => chuỗi rỗng.
         return CollapseLower(s.Normalize(NormalizationForm.FormC), keepMarks: true);
     }
 
-    /// <summary>Như <see cref="Clean"/> nhưng BỎ DẤU và đổi đ -> d: "Nguyễn Đức" -> "nguyen duc".</summary>
+    // Fold: BỎ dấu. Tách về NFD để chữ cái và dấu thành các ký tự riêng, rồi CollapseLower
+    // loại bỏ dấu. Vd "Đặng Quốc Huy" -> "dang quoc huy". Dùng làm khóa cho NameTrie.
     public static string Fold(string? s)
     {
         if (string.IsNullOrEmpty(s)) return string.Empty;
-        // Tách mỗi chữ thành chữ gốc + các dấu rời (NFD), rồi bỏ các dấu rời đó.
         return CollapseLower(s.Normalize(NormalizationForm.FormD), keepMarks: false);
     }
 
+    // Một lượt duyệt O(n) làm 3 việc: chữ thường, bỏ dấu (nếu keepMarks = false), và chuẩn hóa
+    // khoảng trắng (bỏ đầu/cuối, gộp nhiều khoảng trắng liên tiếp thành 1 dấu cách).
+    // Kỹ thuật "khoảng trắng chờ" (pendingSpace): gặp khoảng trắng thì chưa ghi ngay, chỉ ghi
+    // MỘT dấu cách khi sắp ghi ký tự thật tiếp theo => tự động bỏ khoảng trắng cuối chuỗi.
     private static string CollapseLower(string s, bool keepMarks)
     {
-        var buf = new char[s.Length];
-        int n = 0;
-        bool pendingSpace = false;
+        var buf = new char[s.Length];     // Kết quả không bao giờ dài hơn đầu vào.
+        int n = 0;                        // Số ký tự đã ghi vào buf.
+        bool pendingSpace = false;        // Có khoảng trắng đang chờ ghi không.
         for (int i = 0; i < s.Length; i++)
         {
             char c = s[i];
+            // Khoảng trắng (space, tab, xuống dòng...): chỉ đánh dấu chờ nếu đã có chữ phía trước
+            // (n > 0) => khoảng trắng ở ĐẦU chuỗi bị bỏ.
             if (char.IsWhiteSpace(c)) { pendingSpace = n > 0; continue; }
-            if (!keepMarks)
+            if (!keepMarks)               // Chế độ bỏ dấu:
             {
-                if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue;
-                if (c == 'đ' || c == 'Đ') c = 'd';
+                if (CharUnicodeInfo.GetUnicodeCategory(c) == UnicodeCategory.NonSpacingMark) continue; // Bỏ ký tự dấu tổ hợp.
+                if (c == 'đ' || c == 'Đ') c = 'd'; // 'đ' không tách được trong NFD => đổi tay.
             }
-            if (pendingSpace) { buf[n++] = ' '; pendingSpace = false; }
-            buf[n++] = char.ToLowerInvariant(c);
+            if (pendingSpace) { buf[n++] = ' '; pendingSpace = false; } // Ghi đúng 1 dấu cách trước chữ này.
+            buf[n++] = char.ToLowerInvariant(c); // Chữ thường không phụ thuộc ngôn ngữ máy (Invariant).
         }
-        return new string(buf, 0, n);
+        return new string(buf, 0, n);     // Chỉ lấy n ký tự đầu.
     }
 
-    /// <summary>
-    /// So sánh hai chuỗi theo bảng chữ cái tiếng Việt: chữ cái trước, thanh điệu sau,
-    /// cuối cùng mới tới hoa/thường. O(L).
-    /// </summary>
+    // So sánh hai chuỗi theo thứ tự tiếng Việt (tiện dùng, nhưng tạo khóa mỗi lần gọi;
+    // khi so một chuỗi nhiều lần thì nên MakeKey một lần rồi dùng CompareKeys).
     public static int Compare(string? a, string? b) => CompareKeys(MakeKey(a), MakeKey(b));
 
-    /// <summary>
-    /// Khóa so sánh tính sẵn của một chuỗi. Dùng khi cùng một chuỗi phải so sánh nhiều lần
-    /// (vd. sắp xếp): tính khóa O(L) một lần, sau đó mỗi phép so sánh chỉ là so hai dãy số.
-    /// </summary>
+    // Khóa so sánh đã tính sẵn của một chuỗi: 3 tầng so sánh lần lượt.
     public sealed class Key
     {
-        internal readonly int[] Letters, Tones;
-        internal readonly string? Text;   // chuỗi gốc (có thể null) để phân xử cuối cùng, như Compare
+        internal readonly int[] Letters, Tones; // Letters[i]: hạng chữ cái thứ i; Tones[i]: thanh điệu của chữ đó (0..5).
+        internal readonly string? Text;         // Chuỗi gốc, dùng phân xử cuối cùng (vd hoa/thường).
         internal Key(int[] letters, int[] tones, string? text) => (Letters, Tones, Text) = (letters, tones, text);
     }
 
-    /// <summary>Tính khóa so sánh cho <paramref name="s"/>. O(L).</summary>
     public static Key MakeKey(string? s)
     {
-        var (letters, tones) = SortKey(s ?? "");
-        return new Key(letters, tones, s);
+        var (letters, tones) = SortKey(s ?? "");   // null coi như chuỗi rỗng khi tính chữ cái/thanh.
+        return new Key(letters, tones, s);         // Nhưng vẫn giữ null trong Text (null < "" khi so ordinal).
     }
 
-    /// <summary>So sánh hai khóa — cho đúng kết quả như <see cref="Compare"/> trên hai chuỗi gốc.</summary>
     public static int CompareKeys(Key x, Key y)
     {
-        int c = CompareArrays(x.Letters, y.Letters);
+        int c = CompareArrays(x.Letters, y.Letters);              // Tầng 1: chữ cái (bỏ qua thanh). Vd "ám" < "an" vì m < n.
         if (c != 0) return c;
-        c = CompareArrays(x.Tones, y.Tones);
-        return c != 0 ? c : string.CompareOrdinal(x.Text, y.Text);
+        c = CompareArrays(x.Tones, y.Tones);                      // Tầng 2: thanh điệu. Vd "ma" < "mà" < "má".
+        return c != 0 ? c : string.CompareOrdinal(x.Text, y.Text); // Tầng 3: mã Unicode của chuỗi gốc. Vd "An" < "an".
     }
 
-    /// <summary>
-    /// So sánh họ tên kiểu Việt Nam: TÊN (từ cuối) trước, rồi tới họ + tên đệm.
-    /// "Vũ An" &lt; "Đỗ Bình";  "Lê Anh" &lt; "Nguyễn Anh".
-    /// </summary>
+    // So sánh họ tên kiểu Việt Nam (tên trước, họ sau) bằng cách so ordinal hai khóa chuỗi.
     public static int CompareNames(string? a, string? b) => string.CompareOrdinal(MakeNameKey(a), MakeNameKey(b));
 
+    // Ký tự phân cách giữa các phần của khóa. Nhỏ hơn mọi ký tự mã hóa khác (đều >= 2),
+    // nên phần ngắn hơn (là tiền tố) luôn đứng trước: "an" < "anh".
     private const char EndOfPart = (char)1;
 
-    /// <summary>
-    /// Khóa so sánh họ tên, tính O(L) một lần: so <c>string.CompareOrdinal</c> hai khóa cho
-    /// cùng kết quả (cùng dấu) với <see cref="CompareNames"/> trên hai tên gốc. Khi sắp n người,
-    /// mỗi phép so sánh chỉ còn là MỘT lần so hai chuỗi thay vì chuẩn hóa lại hai tên.
-    /// </summary>
-    /// <remarks>
-    /// Các dãy cần so lần lượt (chữ cái, thanh, chuỗi của TÊN; rồi của họ + đệm; cuối cùng
-    /// chuỗi gốc) được nối thành một chuỗi:
-    ///   - mỗi số được mã hóa thành ký tự sao cho số nhỏ hơn => ký tự nhỏ hơn;
-    ///   - sau mỗi dãy là ký tự kết thúc (char)1, nhỏ hơn mọi mã, nên dãy ngắn là tiền tố
-    ///     của dãy dài vẫn đứng trước — đúng như so sánh từng dãy riêng.
-    /// </remarks>
+    // Tạo khóa CHUỖI sao cho so sánh ordinal hai khóa cho đúng thứ tự họ tên tiếng Việt.
+    // Lợi ích: khóa tính một lần rồi lưu cache (Student.NameKey); mỗi phép so sánh lúc sắp xếp
+    // chỉ còn là string.CompareOrdinal rất nhanh. Cấu trúc khóa (mỗi phần kết thúc bằng EndOfPart):
+    //   [chữ cái của tên][thanh của tên][tên] [chữ cái họ+đệm][thanh họ+đệm][họ+đệm] [chuỗi gốc]
     public static string MakeNameKey(string? name)
     {
-        var (rest, given) = SplitGivenName(Clean(name));
-        var (givenLetters, givenTones) = SortKey(given);
-        var (restLetters, restTones) = SortKey(rest);
+        var (rest, given) = SplitGivenName(Clean(name));  // Tách "nguyễn văn" | "an" (sau khi chuẩn hóa).
+        var (givenLetters, givenTones) = SortKey(given);  // Hạng chữ cái + thanh của TÊN.
+        var (restLetters, restTones) = SortKey(rest);     // Hạng chữ cái + thanh của HỌ + ĐỆM.
+        // Ước lượng sức chứa để StringBuilder không phải nới: mỗi phần 2 lần độ dài (chữ cái + thanh) + chuỗi gốc + phân cách.
         var sb = new StringBuilder(2 * (given.Length + rest.Length) + (name?.Length ?? 0) + 6);
-        // Đúng thứ tự phân xử của CompareKeys(tên) rồi CompareKeys(họ + đệm): chữ cái, thanh, chuỗi.
-        AppendPart(sb, givenLetters);
-        AppendPart(sb, givenTones);
-        sb.Append(given).Append(EndOfPart);   // họ tên đã qua Clean/Validate: không có ký tự điều khiển
-        AppendPart(sb, restLetters);
-        AppendPart(sb, restTones);
-        sb.Append(rest).Append(EndOfPart);
-        // Phân xử cuối bằng chuỗi gốc (như CompareOrdinal(a, b)); null đứng trước mọi chuỗi.
-        if (name != null) sb.Append(EndOfPart).Append(name);
+        AppendPart(sb, givenLetters);                     // Ưu tiên 1: chữ cái của tên.
+        AppendPart(sb, givenTones);                       // Ưu tiên 2: thanh điệu của tên.
+        sb.Append(given).Append(EndOfPart);               // Ưu tiên 3: chính chuỗi tên (đã Clean).
+        AppendPart(sb, restLetters);                      // Ưu tiên 4: chữ cái họ + đệm.
+        AppendPart(sb, restTones);                        // Ưu tiên 5: thanh họ + đệm.
+        sb.Append(rest).Append(EndOfPart);                // Ưu tiên 6: chuỗi họ + đệm.
+        if (name != null) sb.Append(EndOfPart).Append(name); // Ưu tiên 7: chuỗi gốc chưa chuẩn hóa (phân biệt hoa/thường, khoảng trắng).
         return sb.ToString();
     }
 
-    // Mã hóa giữ thứ tự: hạng < 1000 -> 1 ký tự (2..1001); ký tự lạ (hạng 1000 + c) -> 2 ký tự
-    // bắt đầu bằng 0x80xx, lớn hơn mọi mã 1 ký tự. Không mã nào là tiền tố của mã khác.
+    // Mã hóa dãy số nguyên thành ký tự sao cho THỨ TỰ ORDINAL của chuỗi = thứ tự của dãy số.
+    //   - Giá trị nhỏ (< 1000: khoảng trắng, chữ số, chữ cái Việt, thanh 0..5): 1 ký tự = v + 2
+    //     (cộng 2 để tránh 0 và EndOfPart = 1).
+    //   - Giá trị lớn (ký tự lạ, hạng = 1000 + mã): 2 ký tự — byte cao đặt từ 0x8000 (luôn lớn hơn
+    //     mọi ký tự 1-ô ở trên), byte thấp + 2. So từng cặp vẫn giữ đúng thứ tự.
     private static void AppendPart(StringBuilder sb, int[] values)
     {
         foreach (int v in values)
         {
-            if (v < 1000) sb.Append((char)(v + 2));
+            if (v < 1000) sb.Append((char)(v + 2));     // Mã hóa 1 ký tự.
             else
             {
-                int c = v - 1000;
-                sb.Append((char)(0x8000 + (c >> 8))).Append((char)(2 + (c & 0xFF)));
+                int c = v - 1000;                         // Lấy lại mã Unicode gốc.
+                sb.Append((char)(0x8000 + (c >> 8))).Append((char)(2 + (c & 0xFF))); // 8 bit cao rồi 8 bit thấp.
             }
         }
-        sb.Append(EndOfPart);
+        sb.Append(EndOfPart);                             // Kết thúc phần.
     }
 
-    // "nguyễn văn an" -> ("nguyễn văn", "an")
     private static (string FamilyAndMiddle, string Given) SplitGivenName(string name)
     {
-        int sp = -1;
-        for (int i = name.Length - 1; i >= 0; i--) if (name[i] == ' ') { sp = i; break; }
+        int sp = -1;                                       // Vị trí dấu cách CUỐI CÙNG.
+        for (int i = name.Length - 1; i >= 0; i--) if (name[i] == ' ') { sp = i; break; } // Quét từ phải sang.
+        // Không có dấu cách => cả chuỗi là tên. Ngược lại: trước dấu cách là họ + đệm, sau là tên.
         return sp < 0 ? ("", name) : (name.Substring(0, sp), name.Substring(sp + 1));
     }
 
-    // Khóa sắp xếp: mỗi chữ -> (hạng chữ cái, thanh điệu).
+    // Phân tích chuỗi thành 2 dãy song song: hạng chữ cái và thanh điệu của từng chữ.
+    // Chuỗi được tách NFD: mỗi chữ cái gốc theo sau bởi 0..2 dấu tổ hợp. Có 2 loại dấu:
+    //   - Dấu tạo CHỮ CÁI MỚI : trăng (ă), mũ (â ê ô), móc (ơ ư)  => đổi chữ cái.
+    //   - Dấu THANH ĐIỆU      : huyền, hỏi, ngã, sắc, nặng        => ghi vào tones.
+    // Vd "ỗ" = 'o' + U+0302 (mũ) + U+0303 (ngã) => chữ 'ô', thanh 3 (ngã).
     private static (int[] Letters, int[] Tones) SortKey(string s)
     {
-        string d = s.Normalize(NormalizationForm.FormD);
-        var letters = new int[d.Length];
+        string d = s.Normalize(NormalizationForm.FormD); // Tách chữ cái và dấu.
+        var letters = new int[d.Length];                 // Cấp dư (số chữ <= số ký tự NFD), cắt gọn ở cuối.
         var tones = new int[d.Length];
-        int n = 0;
+        int n = 0;                                       // Số chữ đã xử lý.
         for (int i = 0; i < d.Length; i++)
         {
-            char c = char.ToLowerInvariant(d[i]);   // 'Đ' -> 'đ' (đ không tách dấu trong NFD)
-            int tone = 0;
-            // Gom các dấu rời đứng sau chữ gốc: dấu mũ/trăng/móc đổi CHỮ CÁI, còn lại là THANH.
+            char c = char.ToLowerInvariant(d[i]);        // Chữ cái gốc, chữ thường.
+            int tone = 0;                                // Mặc định thanh ngang.
+            // Gom mọi dấu tổ hợp đi liền sau chữ cái này (thứ tự dấu trong NFD không cố định nên xét từng cái).
             while (i + 1 < d.Length && CharUnicodeInfo.GetUnicodeCategory(d[i + 1]) == UnicodeCategory.NonSpacingMark)
             {
-                char m = d[++i];
+                char m = d[++i];                         // Lấy dấu và tiến chỉ số (dấu không thành chữ riêng).
                 switch (m)
                 {
-                    case '̆': if (c == 'a') c = 'ă'; break;                 // dấu trăng
-                    case '̂': c = c switch { 'a' => 'â', 'e' => 'ê', 'o' => 'ô', _ => c }; break; // dấu mũ
-                    case '̛': c = c switch { 'o' => 'ơ', 'u' => 'ư', _ => c }; break;              // dấu móc
-                    case '̀': tone = 1; break;   // huyền
-                    case '̉': tone = 2; break;   // hỏi
-                    case '̃': tone = 3; break;   // ngã
-                    case '́': tone = 4; break;   // sắc
-                    case '̣': tone = 5; break;   // nặng
+                    case '̆': if (c == 'a') c = 'ă'; break;                     // Dấu trăng U+0306: a -> ă.
+                    case '̂': c = c switch { 'a' => 'â', 'e' => 'ê', 'o' => 'ô', _ => c }; break; // Dấu mũ U+0302.
+                    case '̛': c = c switch { 'o' => 'ơ', 'u' => 'ư', _ => c }; break;            // Dấu móc U+031B.
+                    case '̀': tone = 1; break;   // Huyền U+0300.
+                    case '̉': tone = 2; break;   // Hỏi U+0309.
+                    case '̃': tone = 3; break;   // Ngã U+0303.
+                    case '́': tone = 4; break;   // Sắc U+0301.
+                    case '̣': tone = 5; break;   // Nặng U+0323. (Dấu khác: bỏ qua.)
                 }
             }
-            letters[n] = Rank(c);
-            tones[n] = tone;
+            letters[n] = Rank(c);                        // Hạng của chữ cái (sau khi đã áp dấu trăng/mũ/móc).
+            tones[n] = tone;                             // Thanh của chữ đó.
             n++;
         }
-        return (Trim(letters, n), Trim(tones, n));
+        return (Trim(letters, n), Trim(tones, n));       // Cắt bỏ phần cấp dư.
     }
 
-    // Hạng của một ký tự: khoảng trắng < chữ số < chữ cái tiếng Việt < ký tự khác.
     private static int Rank(char c)
     {
-        if (c == ' ') return 0;
-        if (c >= '0' && c <= '9') return 1 + (c - '0');
-        int idx = Alphabet.IndexOf(c);
-        return idx >= 0 ? 100 + idx : 1000 + c;
+        if (c == ' ') return 0;                          // Khoảng trắng nhỏ nhất => "an b" < "anb", tên ngắn đứng trước.
+        if (c >= '0' && c <= '9') return 1 + (c - '0');  // Chữ số: 1..10, đứng trước chữ cái.
+        int idx = Alphabet.IndexOf(c);                   // Vị trí trong bảng chữ cái tiếng Việt.
+        return idx >= 0 ? 100 + idx : 1000 + c;          // Chữ Việt: 100..132; ký tự lạ: 1000 + mã Unicode (đứng sau cùng).
     }
 
+    // Trả về n phần tử đầu của a (dùng lại chính a nếu vừa khít, tránh cấp phát).
     private static int[] Trim(int[] a, int n)
     {
         if (a.Length == n) return a;
@@ -208,12 +203,13 @@ public static class VietnameseText
         return r;
     }
 
-    // So sánh từ điển hai dãy số; dãy là tiền tố của dãy kia thì dãy ngắn đứng trước.
     private static int CompareArrays(int[] x, int[] y)
     {
-        int len = x.Length < y.Length ? x.Length : y.Length;
+        // So sánh TỪ ĐIỂN (lexicographic) hai dãy số: phần tử khác nhau đầu tiên quyết định;
+        // nếu dãy này là tiền tố của dãy kia thì dãy ngắn hơn đứng trước.
+        int len = x.Length < y.Length ? x.Length : y.Length;   // Độ dài phần chung.
         for (int i = 0; i < len; i++)
-            if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
-        return x.Length.CompareTo(y.Length);
+            if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;    // Khác nhau tại i.
+        return x.Length.CompareTo(y.Length);                   // Bằng nhau toàn phần chung => so độ dài.
     }
 }

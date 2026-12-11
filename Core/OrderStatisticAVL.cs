@@ -1,86 +1,48 @@
-// Core/OrderStatisticAvl.cs
-// =============================================================================
-// CÂY AVL THỐNG KÊ THỨ TỰ (ORDER-STATISTIC AVL) — chỉ mục theo GPA
-// =============================================================================
-// 1) Cây nhị phân tìm kiếm (BST):
-//    Với mọi nút: khóa cây con TRÁI < khóa nút < khóa cây con PHẢI.
-//    Nhờ vậy tìm/chèn/xóa chỉ đi theo MỘT đường từ gốc xuống => O(chiều cao).
-//    Nhưng nếu chèn dữ liệu đã sắp xếp (1, 2, 3, ...) BST thường bị lệch thành
-//    "danh sách liên kết", chiều cao = n => O(n). AVL giải quyết vấn đề này.
-//
-// 2) AVL = BST TỰ CÂN BẰNG:
-//    Hệ số cân bằng (balance factor) bf = height(trái) - height(phải)
-//    luôn thuộc {-1, 0, 1} tại MỌI nút. Khi chèn/xóa làm bf = ±2 thì xoay cây.
-//    => chiều cao luôn ≤ 1.44·log2(n+2), mọi thao tác O(log n).
-//
-//    Bốn trường hợp mất cân bằng và cách xoay:
-//
-//    LL (lệch trái-trái)        RR (lệch phải-phải)
-//         z                       z
-//        /                         \
-//       y      xoay phải z          y      xoay trái z
-//      /       ---------->  y        \     ---------->    y
-//     x                    / \        x                  / \
-//                         x   z                         z   x
-//
-//    LR (lệch trái-phải): xoay trái y trước (thành LL), rồi xoay phải z.
-//         z            z
-//        /            /
-//       y     ->     x      ->     x
-//        \          /             / \
-//         x        y             y   z
-//
-//    RL (lệch phải-trái): đối xứng với LR — xoay phải y, rồi xoay trái z.
-//
-// 3) KHÓA KÉP (GPA, MSSV):
-//    GPA trùng nhau rất phổ biến. Thay vì mỗi nút giữ một tập MSSV, ta dùng khóa
-//    kép GpaKey: so GPA trước, bằng nhau thì so MSSV. Vì MSSV duy nhất nên mọi
-//    khóa đều khác nhau => mỗi sinh viên là một nút riêng, BST không có khóa trùng.
-//
-// 4) "THỐNG KÊ THỨ TỰ" (order-statistic):
-//    Mỗi nút lưu thêm Size = số nút trong cây con của nó (tính cả chính nó).
-//    Nhờ Size ta trả lời trong O(log n) các câu hỏi:
-//      - SelectKth: ai đứng thứ k?
-//      - CountInRange: có bao nhiêu người có GPA trong [a, b]?
-//    Size (cũng như Height) phải được cập nhật lại sau mỗi lần chèn/xóa/xoay.
-// =============================================================================
 using StudentIndex.Models;
 namespace StudentIndex.Core;
 
-/// <summary>
-/// Cây AVL khóa (GPA, MSSV) — GPA trùng nhau vẫn là khóa khác nhau nhờ MSSV.
-/// Mỗi nút lưu kích thước cây con để hỗ trợ hạng / phần tử thứ k.
-/// </summary>
+// =====================================================================================
+// OrderStatisticAvl — CÂY AVL CÓ THỐNG KÊ THỨ TỰ (order-statistic tree), khóa là GPA.
+//
+// 1) Cây nhị phân tìm kiếm (BST): với mọi nút n, mọi khóa ở cây con trái < n.Key < mọi khóa
+//    ở cây con phải. Khóa là GpaKey = (GPA, MSSV): so GPA trước, bằng nhau thì so MSSV.
+//    Nhờ có MSSV, nhiều sinh viên trùng GPA vẫn có khóa phân biệt => mỗi nút đúng 1 sinh viên.
+//
+// 2) Cân bằng AVL: tại mọi nút, |chiều cao(trái) - chiều cao(phải)| <= 1 (balance factor).
+//    Sau mỗi lần thêm/xóa, nếu lệch thì XOAY (rotation) để cân bằng lại. Nhờ đó chiều cao
+//    luôn <= ~1.44·log2(n) => Insert / Remove / tìm kiếm đều O(log n) kể cả khi dữ liệu
+//    được chèn theo thứ tự tăng dần (BST thường sẽ suy biến thành danh sách O(n)).
+//
+// 3) Thống kê thứ tự: mỗi nút lưu thêm Size = số nút trong cây con gốc tại nó.
+//    Nhờ Size, ta trả lời được trong O(log n):
+//      - SelectKth(k): sinh viên có GPA cao thứ k.
+//      - CountInRange(a, b): có bao nhiêu sinh viên có GPA trong [a, b] (không cần duyệt từng người).
+// =====================================================================================
 public class OrderStatisticAvl
 {
+    // Một nút của cây.
     private sealed class Node(GpaKey key, Student value)
     {
-        public GpaKey Key = key;      // khóa so sánh (GPA, MSSV)
-        public Student Value = value; // tham chiếu tới sinh viên (do bảng băm sở hữu)
-        public Node? Left, Right;
-        public int Height = 1;        // chiều cao cây con gốc tại nút này (lá = 1)
-        public int Size = 1;          // số nút trong cây con gốc tại nút này
+        public GpaKey Key = key;          // Khóa (GPA, MSSV) dùng để sắp xếp trong cây.
+        public Student Value = value;     // Sinh viên tương ứng.
+        public Node? Left, Right;         // Con trái (khóa nhỏ hơn) và con phải (khóa lớn hơn).
+        public int Height = 1;            // Chiều cao cây con gốc tại nút này (lá có Height = 1, null coi là 0).
+        public int Size = 1;              // Số nút trong cây con gốc tại nút này (lá có Size = 1).
     }
 
-    private Node? _root;
+    private Node? _root;                  // Gốc cây (null khi cây rỗng).
 
-    /// <summary>Số sinh viên trong cây = Size của gốc. O(1).</summary>
-    public int Count => Size(_root);
+    public int Count => Size(_root);      // Tổng số nút = Size của gốc: O(1), không cần đếm lại.
 
-    /// <summary>Thêm sinh viên theo GPA hiện tại; false nếu khóa đã tồn tại. O(log n).</summary>
-    public bool Insert(Student s) // hàm Insert() puplic cho client
+    // Thêm sinh viên; trả về false nếu khóa (GPA, MSSV) đã tồn tại.
+    public bool Insert(Student s)
     {
-        bool added = false;
-        // Hàm đệ quy trả về gốc MỚI của cây con (có thể đổi sau khi xoay).
-        _root = Insert(_root, GpaKey.From(s), s, ref added); // Gọi hàm Insert() private bên dưới
+        bool added = false;                                   // Hàm đệ quy sẽ bật cờ này khi thật sự tạo nút mới.
+        _root = Insert(_root, GpaKey.From(s), s, ref added);  // Gốc có thể đổi sau khi xoay => gán lại.
         return added;
     }
 
-    /// <summary>
-    /// Xóa theo khóa (GPA, MSSV); false nếu không có. O(log n).
-    /// Lưu ý: phải truyền GPA CŨ của sinh viên (trước khi sửa), nếu không sẽ
-    /// tìm sai đường trong cây.
-    /// </summary>
+    // Xóa nút có khóa key; trả về false nếu không tìm thấy.
     public bool Remove(GpaKey key)
     {
         bool removed = false;
@@ -88,226 +50,206 @@ public class OrderStatisticAvl
         return removed;
     }
 
-    /// <summary>
-    /// Sinh viên có hạng k (1 = GPA cao nhất). O(log n).
-    /// Tại nút n, gọi r = Size(n.Right) (số khóa lớn hơn n trong cây con này):
-    ///   - k ≤ r      : đáp án nằm bên phải.
-    ///   - k == r + 1 : chính là n.
-    ///   - k > r + 1  : sang trái, trừ đi (r + 1) phần tử đã bỏ qua.
-    /// </summary>
+    // CHỌN PHẦN TỬ THỨ k theo thứ tự GIẢM DẦN (k = 1 là GPA cao nhất). Độ phức tạp O(log n).
+    // Ý tưởng: tại nút n, cây con PHẢI chứa Size(n.Right) phần tử LỚN HƠN n.
+    //   - k <= right          : phần tử cần tìm nằm trong cây con phải.
+    //   - k == right + 1      : chính là n (có đúng "right" phần tử lớn hơn nó).
+    //   - k >  right + 1      : nằm bên trái; bỏ qua right + 1 phần tử lớn hơn => tìm phần tử thứ k-(right+1) bên trái.
     public Student SelectKth(int k)
     {
-        if (k < 1 || k > Count) throw new ArgumentOutOfRangeException(nameof(k));
-        var n = _root!;
+        if (k < 1 || k > Count) throw new ArgumentOutOfRangeException(nameof(k)); // k phải nằm trong [1, Count].
+        var n = _root!;                                // Cây chắc chắn khác rỗng vì Count >= k >= 1.
         while (true)
         {
-            int right = Size(n.Right);
-            if (k <= right) n = n.Right!;
-            else if (k == right + 1) return n.Value;
-            else { k -= right + 1; n = n.Left!; }
+            int right = Size(n.Right);                 // Số phần tử lớn hơn n trong cây con của n.
+            if (k <= right) n = n.Right!;              // Đi sang phải, k giữ nguyên.
+            else if (k == right + 1) return n.Value;   // Tìm thấy.
+            else { k -= right + 1; n = n.Left!; }      // Đi sang trái, trừ đi số phần tử đã bỏ qua.
         }
     }
 
-    /// <summary>
-    /// Số sinh viên có GPA trong [a, b]. O(log n) — không cần duyệt từng người.
-    /// = (số người có GPA ≤ b) - (số người có GPA &lt; a).
-    /// </summary>
+    // Đếm số sinh viên có GPA trong [a, b] bằng hiệu hai lần "đếm số phần tử nhỏ hơn":
+    //   #{GPA <= b} - #{GPA < a}. Mỗi lần đếm O(log n) nên tổng O(log n). a > b thì đoạn rỗng.
     public int CountInRange(double a, double b) => a > b ? 0 : CountLess(b, inclusive: true) - CountLess(a, inclusive: false);
 
-    /// <summary>Sinh viên có đúng GPA này = khoảng [gpa, gpa]. O(log n + k).</summary>
+    // Tìm mọi sinh viên có GPA đúng bằng gpa = tìm theo khoảng [gpa, gpa].
     public DynamicArray<Student> FindExact(double gpa) => FindRange(gpa, gpa);
 
-    /// <summary>Sinh viên có GPA trong [low, high], tăng dần. O(log n + k).</summary>
+    // Lấy mọi sinh viên có GPA trong [low, high], theo thứ tự tăng dần (GPA, MSSV).
     public DynamicArray<Student> FindRange(double low, double high)
     {
         var result = new DynamicArray<Student>();
-        // Làm tròn 2 chữ số để 3.0999999 được coi là 3.1, khớp với dữ liệu đã lưu.
-        Collect(_root, Student.RoundGpa(low), Student.RoundGpa(high), result); // Có validate [low,high] trong UI
+        // Làm tròn 2 chữ số như GPA đã lưu, để vd 3.449..3.451 vẫn khớp 3.45.
+        Collect(_root, Student.RoundGpa(low), Student.RoundGpa(high), result);
         return result;
     }
 
-    /// <summary>
-    /// Duyệt trung thứ tự NGƯỢC (phải - nút - trái) => GPA giảm dần, đúng thứ tự hạng
-    /// 1, 2, 3, ... (khớp SelectKth). Không cần sắp lại. O(n).
-    /// </summary>
+    // Toàn bộ sinh viên theo GPA giảm dần = TopK với k không giới hạn.
     public DynamicArray<Student> InOrderDescending() => TopK(int.MaxValue);
 
-    /// <summary>
-    /// k sinh viên GPA cao nhất (hạng 1..k). Duyệt ngược và DỪNG khi đủ k phần tử:
-    /// O(log n + k) thay vì O(n). k ≥ Count thì trả về tất cả.
-    /// </summary>
+    // k sinh viên có GPA cao nhất, theo thứ tự giảm dần.
     public DynamicArray<Student> TopK(int k)
     {
         if (k < 0) throw new ArgumentOutOfRangeException(nameof(k), "k phải ≥ 0.");
         var result = new DynamicArray<Student>();
-        CollectDescending(_root, k, result);
+        CollectDescending(_root, k, result);     // Duyệt ngược (phải -> gốc -> trái) và dừng sớm khi đủ k.
         return result;
     }
 
-    /// <summary>Chiều cao của cây (dùng cho test).</summary>
-    public int Height => H(_root);
+    public int Height => H(_root);               // Chiều cao cả cây (0 nếu rỗng).
 
-    /// <summary>Kiểm tra AVL + size + thứ tự BST (dùng cho test).</summary>
-    // Chỉ Tests gọi hàm này — giữ lại vì spec yêu cầu và là cách duy nhất để test kiểm tra cây cân bằng.
+    // Kiểm tra toàn bộ bất biến của cây (dùng cho test/debug): thứ tự BST, cân bằng AVL,
+    // Height và Size lưu đúng ở mọi nút. Check trả -1 nếu có vi phạm.
     public bool IsBalanced() => Check(_root, null, null) >= 0;
 
-    // =========================================================================
-    // PHẦN NỘI BỘ
-    // =========================================================================
+    private static int H(Node? n) => n?.Height ?? 0;  // Chiều cao, quy ước nút null = 0.
+    private static int Size(Node? n) => n?.Size ?? 0; // Kích thước, quy ước nút null = 0.
 
-    // Nút null có chiều cao 0 và kích thước 0 — giúp công thức gọn, khỏi kiểm tra null.
-    private static int H(Node? n) => n?.Height ?? 0;
-    private static int Size(Node? n) => n?.Size ?? 0;
-
-    // Tính lại Height và Size của n từ hai con. Gọi mỗi khi con của n thay đổi.
+    // Tính lại Height và Size của n từ hai con. PHẢI gọi mỗi khi con của n thay đổi.
     private static void Update(Node n)
     {
-        n.Height = 1 + Math.Max(H(n.Left), H(n.Right));
-        n.Size = 1 + Size(n.Left) + Size(n.Right);
+        n.Height = 1 + Math.Max(H(n.Left), H(n.Right)); // Cao hơn con cao nhất 1 tầng.
+        n.Size = 1 + Size(n.Left) + Size(n.Right);      // Chính nó + hai cây con.
     }
 
-    // Xoay phải quanh y (dùng cho trường hợp LL):
-    //        y              x
-    //       / \            / \
-    //      x   C   ==>    A   y
-    //     / \                / \
-    //    A   B              B   C
-    // B chuyển từ con phải của x sang con trái của y; thứ tự A < x < B < y < C giữ nguyên.
-    // Cập nhật y TRƯỚC vì y giờ là con của x.
+    // XOAY PHẢI quanh y (dùng khi cây lệch trái):
+    //
+    //         y                x
+    //        / \              / \
+    //       x   C    ==>     A   y
+    //      / \                  / \
+    //     A   B                B   C
+    //
+    // Thứ tự BST A < x < B < y < C được giữ nguyên; chỉ đổi 3 con trỏ.
     private static Node RotateRight(Node y)
     {
-        var x = y.Left!;
-        y.Left = x.Right; x.Right = y;
-        Update(y); Update(x);
-        return x;
+        var x = y.Left!;                  // x là con trái, sẽ trở thành gốc mới.
+        y.Left = x.Right; x.Right = y;    // B chuyển từ phải của x sang trái của y; y thành con phải của x.
+        Update(y); Update(x);             // Cập nhật y TRƯỚC (giờ là con), rồi mới tới x (cha) vì x phụ thuộc y.
+        return x;                         // Trả về gốc mới của cây con.
     }
 
-    // Xoay trái quanh x (dùng cho trường hợp RR) — đối xứng với xoay phải.
-    //      x                  y
-    //     / \                / \
-    //    A   y     ==>      x   C
-    //       / \            / \
-    //      B   C          A   B
+    // XOAY TRÁI quanh x (đối xứng với xoay phải, dùng khi cây lệch phải):
+    //
+    //       x                    y
+    //      / \                  / \
+    //     A   y      ==>       x   C
+    //        / \              / \
+    //       B   C            A   B
     private static Node RotateLeft(Node x)
     {
-        var y = x.Right!;
-        x.Right = y.Left; y.Left = x;
-        Update(x); Update(y);
+        var y = x.Right!;                 // y là con phải, sẽ trở thành gốc mới.
+        x.Right = y.Left; y.Left = x;     // B chuyển sang phải của x; x thành con trái của y.
+        Update(x); Update(y);             // Cập nhật con trước, cha sau.
         return y;
     }
 
-    // Cân bằng lại nút n sau khi cây con của nó thay đổi. Trả về gốc mới.
+    // CÂN BẰNG LẠI nút n sau khi một cây con của nó thay đổi chiều cao. 4 trường hợp kinh điển:
+    //   LL (lệch trái, con trái lệch trái)   : 1 lần xoay phải.
+    //   LR (lệch trái, con trái lệch phải)   : xoay trái ở con trái, rồi xoay phải ở n.
+    //   RR (lệch phải, con phải lệch phải)   : 1 lần xoay trái.
+    //   RL (lệch phải, con phải lệch trái)   : xoay phải ở con phải, rồi xoay trái ở n.
     private static Node Rebalance(Node n)
     {
-        Update(n);
-        int bf = H(n.Left) - H(n.Right);
-        if (bf > 1) // lệch TRÁI
+        Update(n);                                    // Chiều cao/Size của n phải đúng trước khi tính độ lệch.
+        int bf = H(n.Left) - H(n.Right);              // Balance factor: > 0 lệch trái, < 0 lệch phải.
+        if (bf > 1)                                   // Lệch trái quá mức.
         {
-            // Nếu con trái lại lệch PHẢI => trường hợp LR: xoay trái con trái trước để thành LL.
-            if (H(n.Left!.Left) < H(n.Left.Right)) n.Left = RotateLeft(n.Left); // LR
-            return RotateRight(n);                                               // LL
+            // Trường hợp LR: con trái nặng về phía phải => xoay trái con trái để đưa về dạng LL.
+            if (H(n.Left!.Left) < H(n.Left.Right)) n.Left = RotateLeft(n.Left);
+            return RotateRight(n);                    // Trường hợp LL (hoặc LR đã được chuyển thành LL).
         }
-        if (bf < -1) // lệch PHẢI
+        if (bf < -1)                                  // Lệch phải quá mức.
         {
-            // Nếu con phải lại lệch TRÁI => trường hợp RL: xoay phải con phải trước để thành RR.
-            if (H(n.Right!.Right) < H(n.Right.Left)) n.Right = RotateRight(n.Right); // RL
-            return RotateLeft(n);                                                    // RR
+            // Trường hợp RL: con phải nặng về phía trái => xoay phải con phải để đưa về dạng RR.
+            if (H(n.Right!.Right) < H(n.Right.Left)) n.Right = RotateRight(n.Right);
+            return RotateLeft(n);                     // Trường hợp RR.
         }
-        return n; // đã cân bằng (bf ∈ {-1, 0, 1})
+        return n;                                     // |bf| <= 1: đã cân bằng, giữ nguyên.
     }
 
-    // Chèn đệ quy như BST thường, rồi cân bằng lại từng nút trên đường quay về gốc.
+    // Chèn đệ quy: đi xuống như BST, tạo lá mới, rồi trên đường quay về (unwinding)
+    // cân bằng lại từng nút tổ tiên. Trả về gốc (có thể mới) của cây con.
     private static Node Insert(Node? n, GpaKey key, Student s, ref bool added)
     {
-        if (n == null) { added = true; return new Node(key, s); } // vị trí trống: tạo lá mới
-        int c = key.CompareTo(n.Key); // so sánh key input với key của node hiện tại
-        if (c < 0) n.Left = Insert(n.Left, key, s, ref added); // nếu key input nhỏ hơn thì tiếp tục đệ quy về trái
-        else if (c > 0) n.Right = Insert(n.Right, key, s, ref added); // nếu key input lớn hơn thì tiếp tục đệ quy về phải
-        else return n; // khóa đã có: không chèn
-        return Rebalance(n); // Balance lại sau khi add node mới
+        if (n == null) { added = true; return new Node(key, s); } // Gặp chỗ trống => tạo lá mới.
+        int c = key.CompareTo(n.Key);                              // So khóa cần chèn với khóa của nút hiện tại.
+        if (c < 0) n.Left = Insert(n.Left, key, s, ref added);     // Nhỏ hơn => chèn vào cây con trái.
+        else if (c > 0) n.Right = Insert(n.Right, key, s, ref added); // Lớn hơn => chèn vào cây con phải.
+        else return n;                                             // Trùng khóa => không chèn, cây không đổi.
+        return Rebalance(n);                                       // Cập nhật Height/Size và xoay nếu cần.
     }
 
-    // Xóa đệ quy. Ba trường hợp khi tìm thấy nút cần xóa:
-    //   (1) Lá               : bỏ luôn (trả về null).
-    //   (2) Có một con       : thay nút bằng con duy nhất đó.
-    //   (3) Có hai con       : chép khóa của nút NHỎ NHẤT bên phải (successor)
-    //                          lên nút này, rồi xóa successor ở cây con phải
-    //                          (successor không có con trái nên rơi vào (1) hoặc (2)).
-    // Sau đó cân bằng lại trên đường quay về gốc (xóa có thể cần xoay nhiều lần).
+    // Xóa đệ quy theo 3 trường hợp kinh điển của BST, rồi cân bằng lại trên đường quay về.
     private static Node? Remove(Node? n, GpaKey key, ref bool removed)
     {
-        if (n == null) return null; // không tìm thấy
+        if (n == null) return null;                                 // Không tìm thấy khóa.
         int c = key.CompareTo(n.Key);
-        if (c < 0) n.Left = Remove(n.Left, key, ref removed);
-        else if (c > 0) n.Right = Remove(n.Right, key, ref removed);
-        else
+        if (c < 0) n.Left = Remove(n.Left, key, ref removed);       // Khóa nằm bên trái.
+        else if (c > 0) n.Right = Remove(n.Right, key, ref removed); // Khóa nằm bên phải.
+        else                                                         // Đây là nút cần xóa.
         {
             removed = true;
-            if (n.Left == null) return n.Right;   // (1) hoặc (2)
-            if (n.Right == null) return n.Left;   // (2)
-            var min = n.Right;                    // (3) tìm successor
-            while (min.Left != null) min = min.Left; 
-            n.Key = min.Key; n.Value = min.Value; // chép successor lên nút bi xóa
-            bool dummy = false;
-            n.Right = Remove(n.Right, min.Key, ref dummy);
+            if (n.Left == null) return n.Right;   // TH1/TH2: không có con trái (lá hoặc chỉ có con phải) => con phải thế chỗ.
+            if (n.Right == null) return n.Left;   // TH2: chỉ có con trái => con trái thế chỗ.
+            // TH3: có đủ hai con => tìm nút KẾ TIẾP (successor) = nút nhỏ nhất của cây con phải
+            // (đi phải 1 bước rồi đi trái đến cùng). Nó lớn hơn mọi nút bên trái và nhỏ hơn mọi nút
+            // còn lại bên phải, nên đặt vào vị trí n vẫn đúng thứ tự BST.
+            var min = n.Right;
+            while (min.Left != null) min = min.Left;
+            n.Key = min.Key; n.Value = min.Value;  // Chép dữ liệu của successor lên n.
+            bool dummy = false;                    // Cờ phụ: việc xóa ở đây chắc chắn thành công, không cần dùng.
+            n.Right = Remove(n.Right, min.Key, ref dummy); // Xóa nút successor gốc khỏi cây con phải (nó có tối đa 1 con).
         }
-        return Rebalance(n); // balance lại sau khi xóa
+        return Rebalance(n);                       // Cập nhật và cân bằng lại nút trên đường đi.
     }
 
-    // Đếm số khóa có GPA < g (hoặc ≤ g nếu inclusive) trong O(log n).
-    /* Giải thích logic hàm này:
-    Nếu node n thoải đk GPA, nó và các node bên trái nó đều sẽ thoả nên ta cộng Size(n.Left) + 1 để không phải duyệt từng node 
-    Sau đó nó đi về phía phải để tìm những node thoả điều kiện còn lại bên phải
-    */
-    private int CountLess(double g, bool inclusive) // hàm được dùng cho việc đếm số sv bằng GPA, vd tính số sv có GPA từ 3.0 đến 3.5 thì CountLess(3.5, true) - CountLess(3.0, false)
-    // Thế tại sao không dùng Collect() rồi count danh sách ấy?
-    // Vì lúc ấy để tính tổng số sv thuộc khoảng GPA sẽ phải đi qua 1 array tức là O(k) với k là số sv trong khoảng GPA đó, trong khi CountLess() chỉ cần O(log n) 2 lần.
+    // Đếm số nút có GPA < g (inclusive = false) hoặc <= g (inclusive = true) trong O(log n).
+    // Đi từ gốc xuống: nếu nút hiện tại thỏa điều kiện thì nó VÀ toàn bộ cây con trái của nó đều
+    // thỏa (vì đều nhỏ hơn) => cộng Size(trái) + 1 rồi sang phải tìm thêm; ngược lại sang trái.
+    private int CountLess(double g, bool inclusive)
     {
-        g = Student.RoundGpa(g);
+        g = Student.RoundGpa(g);                   // Làm tròn như GPA đã lưu.
         int count = 0;
         for (var n = _root; n != null;)
         {
-            bool goRight = inclusive ? n.Key.Gpa <= g : n.Key.Gpa < g;
-            if (goRight) { count += Size(n.Left) + 1; n = n.Right; } // => cộng Size(n.Left) + 1 một lần, không cần duyệt từng nút.
-            else n = n.Left;
+            bool goRight = inclusive ? n.Key.Gpa <= g : n.Key.Gpa < g; // Nút n có được tính không?
+            if (goRight) { count += Size(n.Left) + 1; n = n.Right; }   // Tính cả n và cây con trái, rồi xét bên phải.
+            else n = n.Left;                                           // n quá lớn => kết quả chỉ có thể ở bên trái.
         }
         return count;
     }
 
-    // Duyệt trung thứ tự có CẮT TỈA (pruning) để tìm khoảng [low, high]:
-    //   - Chỉ xuống trái nếu GPA nút ≥ low (bên trái có thể còn giá trị ≥ low).
-    //   - Chỉ xuống phải nếu GPA nút ≤ high.
-    // Nhờ vậy các cây con nằm hẳn ngoài khoảng bị bỏ qua => O(log n + k).
+    // Duyệt TRUNG THỨ TỰ (trái - gốc - phải) có CẮT TỈA để lấy các nút có GPA trong [low, high].
+    // Chỉ đi xuống nhánh có thể chứa kết quả => O(log n + số kết quả).
     private static void Collect(Node? n, double low, double high, DynamicArray<Student> result)
     {
         if (n == null) return;
-        if (n.Key.Gpa >= low) Collect(n.Left, low, high, result);
-        if (n.Key.Gpa >= low && n.Key.Gpa <= high) result.Add(n.Value);
-        if (n.Key.Gpa <= high) Collect(n.Right, low, high, result);
+        if (n.Key.Gpa >= low) Collect(n.Left, low, high, result);   // Bên trái chỉ có thể có kết quả nếu n >= low.
+        if (n.Key.Gpa >= low && n.Key.Gpa <= high) result.Add(n.Value); // n nằm trong khoảng => lấy.
+        if (n.Key.Gpa <= high) Collect(n.Right, low, high, result); // Bên phải chỉ có thể có kết quả nếu n <= high.
     }
 
-    // Duyệt ngược (phải - nút - trái), dừng ngay khi đã đủ k phần tử.
-    private static void CollectDescending(Node? n, int k, DynamicArray<Student> result) // dùng cho k sinh viên có GPA cao nhất
+    // Duyệt TRUNG THỨ TỰ NGƯỢC (phải - gốc - trái) để được thứ tự giảm dần; dừng ngay khi đã đủ k.
+    // Nhờ dừng sớm, TopK chỉ tốn O(log n + k) thay vì O(n).
+    private static void CollectDescending(Node? n, int k, DynamicArray<Student> result)
     {
-        if (n == null || result.Count >= k) return; // hết nhánh HOẶC đã đủ k → dừng, bỏ qua cả cây con này
-        CollectDescending(n.Right, k, result);      // bên PHẢI trước: GPA lớn hơn nút → ra trước
-        if (result.Count < k) result.Add(n.Value);  // kiểm tra lại: nhánh phải có thể vừa lấp đủ k
-        CollectDescending(n.Left, k, result);       // cuối cùng bên TRÁI: GPA nhỏ hơn nút
+        if (n == null || result.Count >= k) return;  // Hết nhánh hoặc đã đủ k phần tử.
+        CollectDescending(n.Right, k, result);       // Các phần tử lớn hơn trước.
+        if (result.Count < k) result.Add(n.Value);   // Rồi tới chính n (kiểm tra lại vì nhánh phải có thể đã lấy đủ).
+        CollectDescending(n.Left, k, result);        // Cuối cùng các phần tử nhỏ hơn.
     }
 
-    // Kiểm tra toàn bộ bất biến của cây (chỉ dùng cho test):
-    //   - Thứ tự BST: mọi khóa nằm trong khoảng (min, max) do tổ tiên quy định.
-    //   - |bf| ≤ 1 tại mọi nút.
-    //   - Height và Size lưu trong nút khớp với giá trị tính lại.
-    // Trả về chiều cao nếu hợp lệ, -1 nếu sai.
+    // Kiểm tra đệ quy mọi bất biến. min/max là cận (loại trừ) mà khóa của n phải nằm giữa,
+    // được truyền xuống từ tổ tiên. Trả về chiều cao thực của cây con, hoặc -1 nếu có vi phạm.
     private static int Check(Node? n, GpaKey? min, GpaKey? max)
     {
-        if (n == null) return 0;
-        if (min is { } lo && n.Key.CompareTo(lo) <= 0) return -1;
-        if (max is { } hi && n.Key.CompareTo(hi) >= 0) return -1;
-        int l = Check(n.Left, min, n.Key), r = Check(n.Right, n.Key, max);
-        if (l < 0 || r < 0 || Math.Abs(l - r) > 1) return -1;
-        if (n.Height != 1 + Math.Max(l, r) || n.Size != 1 + Size(n.Left) + Size(n.Right)) return -1;
-        return 1 + Math.Max(l, r);
+        if (n == null) return 0;                                    // Cây rỗng hợp lệ, cao 0.
+        if (min is { } lo && n.Key.CompareTo(lo) <= 0) return -1;   // Khóa phải > cận dưới (vi phạm BST).
+        if (max is { } hi && n.Key.CompareTo(hi) >= 0) return -1;   // Khóa phải < cận trên (vi phạm BST).
+        int l = Check(n.Left, min, n.Key), r = Check(n.Right, n.Key, max); // Con trái: cận trên là n; con phải: cận dưới là n.
+        if (l < 0 || r < 0 || Math.Abs(l - r) > 1) return -1;       // Lỗi ở cây con hoặc mất cân bằng AVL.
+        if (n.Height != 1 + Math.Max(l, r) || n.Size != 1 + Size(n.Left) + Size(n.Right)) return -1; // Height/Size lưu sai.
+        return 1 + Math.Max(l, r);                                  // Chiều cao thực của cây con gốc n.
     }
 }

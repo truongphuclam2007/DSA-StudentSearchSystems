@@ -1,4 +1,3 @@
-@* Bộ icon SVG vẽ tay (không cần thư viện icon). Màu lấy theo currentColor. *@
 <svg class="icon @Class" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
     @switch (Name)
     {
@@ -79,7 +78,6 @@
     [Parameter, EditorRequired] public string Name { get; set; } = "";
     [Parameter] public string? Class { get; set; }
 
-    // Các đỉnh của ngôi sao n cánh (bán kính ngoài R, trong r), cánh đầu tiên hướng lên.
     private static string Star(double cx, double cy, double outer, double inner, int points = 5)
     {
         var sb = new System.Text.StringBuilder();

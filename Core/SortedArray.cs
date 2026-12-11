@@ -1,91 +1,99 @@
-// Core/SortedArray.cs
-// =============================================================================
-// MẢNG LUÔN ĐƯỢC SẮP (SORTED ARRAY) — giữ sẵn một thứ tự, khỏi sắp lại mỗi lần đọc
-// =============================================================================
-// Bài toán: "Hiện tất cả theo SID / theo tên" trên 1 triệu sinh viên. Nếu mỗi lần
-// đọc đều sắp lại thì tốn O(n log n) (~1 giây theo SID, cả phút theo tên tiếng Việt),
-// mà sau mỗi lần thêm / sửa / xóa trang lại đọc lần nữa.
-//
-// Cách làm: dựng mảng đã sắp MỘT lần (MergeSort), sau đó giữ cho nó luôn đúng thứ tự:
-//   - Thêm : tìm nhị phân vị trí O(log n), dời các phần tử sau sang phải một ô O(n).
-//   - Xóa  : tìm nhị phân đúng phần tử O(log n), dời các phần tử sau sang trái O(n).
-// O(n) ở đây chỉ là chép tham chiếu liên tiếp trong bộ nhớ (1 triệu ô ≈ 1 ms),
-// rẻ hơn rất nhiều so với O(n log n) phép so sánh tiếng Việt.
-//
-// Yêu cầu: hàm so sánh phải là thứ tự TOÀN PHẦN (không có hai phần tử khác nhau
-// mà so bằng nhau — ở đây luôn phân xử cuối bằng MSSV), để tìm nhị phân ra đúng
-// một vị trí. Phải gọi Remove TRƯỚC khi sửa trường dùng để so sánh (vd. đổi tên).
-// =============================================================================
 namespace StudentIndex.Core;
 
-/// <summary>Mảng giữ thứ tự theo <c>compare</c>: Add/Remove O(log n + n dời chỗ), đọc theo chỉ số O(1).</summary>
+// =====================================================================================
+// SortedArray<T> — MẢNG LUÔN ĐƯỢC GIỮ CÓ THỨ TỰ.
+//
+// Dùng để liệt kê sinh viên theo MSSV / theo tên mà không phải sắp lại mỗi lần hiển thị.
+//   - Khởi tạo   : MergeSort toàn bộ dữ liệu một lần — O(n log n).
+//   - Add        : tìm vị trí bằng TÌM KIẾM NHỊ PHÂN (O(log n)) rồi dời các phần tử phía sau
+//                  sang phải 1 ô để chèn (O(n)) => tổng O(n).
+//   - Remove     : tìm nhị phân + dời các phần tử phía sau sang trái => O(n).
+//   - this[i]    : O(1).
+// Đánh đổi so với cây cân bằng: thêm/xóa chậm hơn (O(n) so với O(log n)) nhưng duyệt tuần tự
+// và truy cập theo vị trí rất nhanh, bộ nhớ liền mạch, cài đặt đơn giản.
+//
+// Ràng buộc "where T : class": T phải là kiểu tham chiếu, vì Remove so sánh bằng tham chiếu
+// (ReferenceEquals) và gán null cho ô vừa giải phóng.
+//
+// LƯU Ý: Remove chỉ kiểm tra phần tử tại vị trí LowerBound. Vì vậy comparator nên cho thứ tự
+// toàn phần (không bao giờ trả 0 cho hai đối tượng khác nhau) — StudentService làm điều này
+// bằng cách so thêm MSSV khi khóa chính bằng nhau.
+// =====================================================================================
 public sealed class SortedArray<T> where T : class
 {
-    private T[] _items;
-    private readonly Comparison<T> _compare;
+    private T[] _items;                       // Mảng nền; đoạn [0, Count) luôn tăng dần theo _compare.
+    private readonly Comparison<T> _compare;  // Hàm so sánh quyết định thứ tự (readonly: không đổi sau khi tạo).
 
-    public int Count { get; private set; }
+    public int Count { get; private set; }    // Số phần tử đang có.
 
-    /// <summary>Dựng từ các phần tử bất kỳ: sắp một lần bằng MergeSort. O(n log n).</summary>
+    // Khởi tạo từ một mảng chưa sắp. CHÚ Ý: mảng items được sắp TẠI CHỖ và dùng luôn làm mảng nền
+    // (không sao chép, để tiết kiệm bộ nhớ khi có hàng triệu sinh viên) — người gọi nên truyền bản sao.
     public SortedArray(T[] items, Comparison<T> compare)
     {
-        _compare = compare;
-        MergeSort.Sort(items, compare);
-        _items = items.Length > 0 ? items : new T[4];
-        Count = items.Length;
+        _compare = compare;                               // Lưu hàm so sánh.
+        MergeSort.Sort(items, compare);                   // Sắp toàn bộ một lần: O(n log n), ổn định.
+        _items = items.Length > 0 ? items : new T[4];     // Mảng rỗng thì tạo mảng nền dài 4 để Add có chỗ (và gấp đôi được).
+        Count = items.Length;                             // Ban đầu số phần tử = độ dài mảng truyền vào.
     }
 
+    // Đọc phần tử thứ index theo thứ tự đã sắp.
     public T this[int index]
     {
         get
         {
+            // Ép sang uint để bắt cả index âm và index >= Count chỉ bằng một phép so sánh.
             if ((uint)index >= (uint)Count) throw new ArgumentOutOfRangeException(nameof(index));
             return _items[index];
         }
     }
 
-    /// <summary>Chèn đúng chỗ. O(log n) so sánh + O(n) dời chỗ.</summary>
+    // Chèn item vào đúng vị trí để mảng vẫn có thứ tự.
     public void Add(T item)
     {
-        if (Count == _items.Length)
+        if (Count == _items.Length)                       // Hết chỗ => nới mảng gấp đôi (giống DynamicArray).
         {
             var bigger = new T[_items.Length * 2];
             for (int i = 0; i < Count; i++) bigger[i] = _items[i];
             _items = bigger;
         }
-        int pos = LowerBound(item);
-        Array.Copy(_items, pos, _items, pos + 1, Count - pos);   // dời sang phải một ô
-        _items[pos] = item;
-        Count++;
+        int pos = LowerBound(item);                       // Vị trí đầu tiên có phần tử >= item (tìm nhị phân, O(log n)).
+        // Dời đoạn [pos, Count) sang phải 1 ô để chừa chỗ trống ở pos.
+        // Array.Copy xử lý đúng cả khi vùng nguồn và đích chồng lấn nhau.
+        Array.Copy(_items, pos, _items, pos + 1, Count - pos);
+        _items[pos] = item;                               // Đặt phần tử mới vào chỗ trống.
+        Count++;                                          // Tăng số lượng.
     }
 
-    /// <summary>Xóa đúng object (khóa so sánh phải còn là khóa lúc chèn). O(log n + n).</summary>
+    // Xóa đúng ĐỐI TƯỢNG item (so bằng tham chiếu). Trả về true nếu xóa được.
     public bool Remove(T item)
     {
-        int pos = LowerBound(item);
+        int pos = LowerBound(item);                       // Nơi item phải nằm nếu nó có trong mảng.
+        // Không có nếu: pos vượt cuối mảng, hoặc phần tử tại pos không phải chính đối tượng cần xóa.
         if (pos == Count || !ReferenceEquals(_items[pos], item)) return false;
-        Array.Copy(_items, pos + 1, _items, pos, Count - pos - 1); // dời sang trái một ô
-        _items[--Count] = null!;
+        Array.Copy(_items, pos + 1, _items, pos, Count - pos - 1); // Dời đoạn phía sau sang trái 1 ô, đè lên phần tử bị xóa.
+        _items[--Count] = null!;                          // Giảm Count rồi xóa tham chiếu ở ô cuối thừa ra để GC thu hồi được.
         return true;
     }
 
-    /// <summary>Chép ra DynamicArray (giữ thứ tự). O(n).</summary>
+    // Sao chép nội dung (đã có thứ tự) ra một DynamicArray mới — dùng làm "ảnh chụp" để hiển thị.
     public DynamicArray<T> ToDynamicArray()
     {
-        var r = new DynamicArray<T>(Count);
+        var r = new DynamicArray<T>(Count);               // Cấp sẵn đủ sức chứa.
         for (int i = 0; i < Count; i++) r.Add(_items[i]);
         return r;
     }
 
-    // Vị trí đầu tiên có phần tử >= item (tìm nhị phân).
+    // TÌM KIẾM NHỊ PHÂN dạng lower bound: trả về chỉ số NHỎ NHẤT pos sao cho _items[pos] >= item
+    // (hoặc Count nếu mọi phần tử đều nhỏ hơn item). Mỗi vòng lặp loại bỏ một nửa khoảng => O(log n).
     private int LowerBound(T item)
     {
-        int lo = 0, hi = Count;
-        while (lo < hi)
+        int lo = 0, hi = Count;                           // Khoảng tìm kiếm nửa mở [lo, hi); đáp án luôn nằm trong [lo, hi].
+        while (lo < hi)                                   // Còn hơn 0 ứng viên.
         {
-            int mid = lo + (hi - lo) / 2;
+            int mid = lo + (hi - lo) / 2;                 // Điểm giữa (viết vậy để tránh tràn số).
+            // _items[mid] < item => đáp án nằm bên phải mid; ngược lại mid có thể là đáp án => giữ mid trong khoảng.
             if (_compare(_items[mid], item) < 0) lo = mid + 1; else hi = mid;
         }
-        return lo;
+        return lo;                                        // Lúc này lo == hi chính là vị trí cần tìm.
     }
 }

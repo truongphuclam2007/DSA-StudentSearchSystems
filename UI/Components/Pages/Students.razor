@@ -20,7 +20,6 @@
 </header>
 
 <main class="page">
-    @* ---- Số liệu tổng quan ---- *@
     <section class="stats" aria-label="Overview">
         <div class="stat stat-total">
             <Icon Name="users" Class="stat-icon" />
@@ -53,7 +52,6 @@
         </div>
     </section>
 
-    @* ---- Bảng tìm kiếm ---- *@
     <section class="panel search-panel">
         <div class="panel-head">
             <h1>Student Search Engine</h1>
@@ -123,7 +121,6 @@
         </div>
     </section>
 
-    @* ---- Bảng kết quả ---- *@
     <section class="panel table-panel @(loading ? "loading" : null)" aria-busy="@(loading ? "true" : "false")">
         <div class="table-scroll">
             <table class="results">
@@ -206,7 +203,6 @@
     </div>
 </main>
 
-@* ---- Hộp thoại ---- *@
 @if (modal != Modal.None)
 {
     <div class="backdrop" @onclick="CloseModal"></div>
@@ -316,7 +312,6 @@
 
     private StudentService Svc => State.Service;
 
-    // Tìm kiếm
     private string sidQuery = "", nameQuery = "", gpaFrom = "", gpaTo = "", topK = "10";
     private Student[] suggestions = [];
     private Mode mode = Mode.All;
@@ -326,14 +321,12 @@
     private DynamicArray<Student> rows = new();
     private double elapsedMs;
     private int page;
-    private bool loading;   // truy vấn đang chạy nền: hiện "Loading...", bảng cũ vẫn xem được
-    private int queryRun;   // số thứ tự lần chạy; kết quả của lần cũ hơn lần mới nhất bị bỏ
+    private bool loading;
+    private int queryRun;
 
-    // Số liệu
     private double averageGpa, highestGpa;
     private int distinctions;
 
-    // Hộp thoại
     private Modal modal;
     private Student? deleteTarget;
     private string fSid = "", fName = "", fGpa = "";
@@ -342,19 +335,16 @@
     private string csvFileName = "";
     private CsvParseResult? csvParsed;
     private CsvImportResult? replacePreview;
-    private const long MaxCsvBytes = 50 * 1024 * 1024; // 50 MB ≈ 1 triệu dòng
-    private const int MaxSkippedShown = 50;             // file lớn có thể có rất nhiều dòng lỗi
-    private string? csvBusy;                            // != null: đang đọc / nhập, hiện "Loading..." kèm mô tả
+    private const long MaxCsvBytes = 50 * 1024 * 1024;
+    private const int MaxSkippedShown = 50;
+    private string? csvBusy;
 
-    // Thông báo
     private string? toast;
     private bool toastOk;
     private int toastKey;
     private CancellationTokenSource? toastTimer;
 
     protected override Task OnInitializedAsync() => ShowAll();
-
-    // ================================================================ Tìm kiếm
 
     private Task ShowAll()
     {
@@ -412,8 +402,6 @@
         return Query(() => Svc.TopK(k));
     }
 
-    // Chạy truy vấn, đo thời gian, về trang 1. Truy vấn được nhớ để chạy lại sau khi sửa dữ liệu.
-    // Trả về false nếu đã có truy vấn mới hơn thay chỗ (kết quả lần này bị bỏ).
     private Task<bool> Query(Func<DynamicArray<Student>> q)
     {
         lastQuery = q;
@@ -421,11 +409,6 @@
         return Rerun();
     }
 
-    /// <summary>
-    /// Chạy lại truy vấn gần nhất trên luồng nền. Với 1 triệu sinh viên một truy vấn có thể
-    /// mất vài giây (vd. GPA 0 - 4 phải sắp cả triệu người): trong lúc đó trang hiện "Loading..."
-    /// và vẫn bấm được, thay vì đứng im.
-    /// </summary>
     private async Task<bool> Rerun()
     {
         int run = ++queryRun;
@@ -441,7 +424,7 @@
                 double elapsed = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
                 return (r, elapsed, ComputeStats());
             });
-            if (run != queryRun) return false;   // người dùng đã bấm tìm cái khác trong lúc chờ
+            if (run != queryRun) return false;
             rows = result;
             elapsedMs = ms;
             (highestGpa, distinctions, averageGpa) = stats;
@@ -454,14 +437,12 @@
         }
     }
 
-    // Tổng quan: điểm cao nhất = hạng 1 (SelectKth), số xuất sắc = CountInRange, đều O(log n);
-    // trung bình lấy từ tổng GPA cộng dồn trong StudentService, O(1).
     private (double Highest, int Distinctions, double Average) ComputeStats()
     {
         var svc = Svc;
         double highest = 0;
         try { if (svc.Count > 0) highest = svc.SelectKth(1).Gpa; }
-        catch (ArgumentException) { }   // vừa bị xóa hết giữa hai lệnh
+        catch (ArgumentException) { }
         return (highest, svc.CountByGpa(DistinctionGpa, 4.0), svc.AverageGpa);
     }
 
@@ -486,7 +467,6 @@
 
     private Task OnEnter(KeyboardEventArgs e, Func<Task> find) => e.Key == "Enter" ? find() : Task.CompletedTask;
 
-    // Gợi ý tên khi gõ (Trie, tìm theo tiền tố có dấu hay không dấu)
     private void OnNameInput(ChangeEventArgs e)
     {
         nameQuery = e.Value?.ToString() ?? "";
@@ -507,8 +487,6 @@
         suggestions = [];
     }
 
-    // ================================================================ Phân trang
-
     private int PageCount => (rows.Count + PageSize - 1) / PageSize;
     private int PageStart => Math.Min(page * PageSize, rows.Count);
     private int PageEnd => Math.Min(PageStart + PageSize, rows.Count);
@@ -519,8 +497,6 @@
         int from = Math.Max(0, Math.Min(page - 2, PageCount - 5));
         for (int p = from; p < Math.Min(PageCount, from + 5); p++) yield return p;
     }
-
-    // ================================================================ Thêm / sửa / xóa
 
     private void OpenAdd()
     {
@@ -542,7 +518,7 @@
 
     private void CloseModal()
     {
-        if (csvBusy != null) return;   // đang đọc / nhập CSV: chờ xong mới đóng được
+        if (csvBusy != null) return;
         modal = Modal.None;
         formError = null;
         replacePreview = null;
@@ -551,7 +527,6 @@
 
     private async Task SaveForm()
     {
-        // Kiểm tra ngay trên form để báo lỗi rõ ràng, trước khi gọi StudentService.
         string id = fSid.Trim(), name = fName.Trim();
         double? gpa;
         try { gpa = ParseGpa(fGpa, "GPA"); }
@@ -601,8 +576,6 @@
         await Rerun();
     }
 
-    // ================================================================ Nhập CSV
-
     private void OpenImport()
     {
         (csvParsed, replacePreview, formError, csvFileName) = (null, null, null, "");
@@ -645,10 +618,6 @@
         finally { csvBusy = null; }
     }
 
-    /// <summary>
-    /// Hiện "Loading..." rồi chạy việc nặng trên luồng nền, để trang vẽ được thông báo
-    /// thay vì đứng im (file 50 MB mất cỡ 20 giây mỗi bước).
-    /// </summary>
     private async Task RunBusy(string what, Action work)
     {
         csvBusy = what;
@@ -657,7 +626,6 @@
         finally { csvBusy = null; }
     }
 
-    // Chế độ thay thế: tính trước số liệu (không sửa danh sách hiện tại) để người dùng xem lại.
     private void UpdateReplacePreview()
     {
         replacePreview = null;
@@ -683,8 +651,6 @@
         catch (ArgumentException e) { formError = e.Message; }
     }
 
-    // ================================================================ Tiện ích
-
     private void Toast(string text, bool ok)
     {
         toast = text;
@@ -707,7 +673,6 @@
 
     private record GradeInfo(string Label, string Css);
 
-    // Thang xếp loại 4.0: Xuất sắc 3.6+, Giỏi 3.2+, Khá 2.5+, Trung bình 2.0+, Yếu dưới 2.0
     private static GradeInfo Grade(double gpa) => gpa switch
     {
         >= 3.6 => new("Excellent", "excellent"),
@@ -717,7 +682,6 @@
         _ => new("Weak", "weak"),
     };
 
-    // Nhận cả "3.4" và "3,4"; ô trống -> null
     private static double? ParseGpa(string text, string field)
     {
         if (string.IsNullOrWhiteSpace(text)) return null;
